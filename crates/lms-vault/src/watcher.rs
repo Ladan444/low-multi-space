@@ -191,4 +191,48 @@ mod tests {
             PathClass::Ignore
         ));
     }
+
+    #[test]
+    fn watcher_reports_external_writes_and_ignores_internal_ones() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = Arc::new(WriteSuppressionRegistry::new());
+        let watcher =
+            VaultWatcher::start(dir.path(), Arc::clone(&registry)).expect("watcher");
+        std::thread::sleep(Duration::from_millis(200));
+
+        std::fs::write(dir.path().join("external.md"), "# external").expect("write");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_external = false;
+        while Instant::now() < deadline {
+            for signal in watcher.try_recv() {
+                if matches!(signal, WatcherSignal::External { .. }) {
+                    saw_external = true;
+                }
+            }
+            if saw_external {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_external, "external write was not reported");
+
+        registry.register(b"# internal");
+        std::fs::write(dir.path().join("internal.md"), "# internal").expect("write");
+        let until = Instant::now() + Duration::from_millis(1000);
+        let mut internal_reported_external = false;
+        while Instant::now() < until {
+            for signal in watcher.try_recv() {
+                if matches!(signal, WatcherSignal::External { .. }) {
+                    internal_reported_external = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !internal_reported_external,
+            "internal write leaked through the loop guard"
+        );
+    }
 }

@@ -1,15 +1,20 @@
-//! LOW-MULTI-SPACE application shell: theme, fonts, non-blocking core bridge,
-//! spatial canvas, scratchpad and (Phase 2) vault tree + Spotlight.
+//! LOW-MULTI-SPACE application shell: industrial dark theme, Windows fonts,
+//! non-blocking Tokio bridge, spatial canvas, scratchpad, vault tree and the
+//! Spotlight omnibar.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit,
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modifiers, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, Ui, Vec2, WidgetText,
 };
-use lms_canvas::{CanvasState, Palette};
-use lms_types::{CanvasFile, CanvasNode, NodeId};
-use lms_vault::Vault;
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use lms_canvas::{CanvasState, Palette, minimap};
+use lms_types::{CanvasFile, CanvasNode, NodeId, WorldRect};
+use lms_vault::{IndexEntry, SearchHit, Vault, VaultWatcher, WatcherSignal};
 
 use crate::core::{
     CoreBridge, CoreEvent, CoreRequest, NotePayload, SAVE_DEBOUNCE, SCRATCH_DEBOUNCE,
@@ -35,6 +40,177 @@ pub struct LmsApp {
     last_saved_at: Option<Instant>,
     error: Option<String>,
     status: String,
+
+    watcher: Option<VaultWatcher>,
+    watcher_boot: Option<crossbeam_channel::Receiver<Result<VaultWatcher, String>>>,
+    index_entries: Vec<IndexEntry>,
+    index_ticket: u64,
+    vault_tree_open: bool,
+    vault_filter: String,
+    vault_selected: Option<String>,
+
+    spotlight: SpotlightState,
+    spotlight_cache: CommonMarkCache,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpotlightTab {
+    All,
+    Notes,
+    Canvas,
+    Tags,
+    Commands,
+}
+
+impl SpotlightTab {
+    const ORDER: [Self; 5] = [
+        Self::All,
+        Self::Notes,
+        Self::Canvas,
+        Self::Tags,
+        Self::Commands,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "Всё",
+            Self::Notes => "Заметки",
+            Self::Canvas => "Холст",
+            Self::Tags => "Теги",
+            Self::Commands => "Команды",
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ORDER.iter().position(|tab| *tab == self).unwrap_or(0);
+        Self::ORDER[(index + 1) % Self::ORDER.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpotlightCommand {
+    NewCard,
+    FitCanvas,
+    Scratchpad,
+    VaultTree,
+    RefreshIndex,
+    SaveAll,
+}
+
+impl SpotlightCommand {
+    const ALL: [(Self, &'static str, &'static str); 6] = [
+        (
+            Self::NewCard,
+            "Новая карточка",
+            "Создать текстовую карточку в центре холста",
+        ),
+        (
+            Self::FitCanvas,
+            "Вписать холст",
+            "Показать все карточки в кадре",
+        ),
+        (
+            Self::Scratchpad,
+            "Быстрый блокнот",
+            "Открыть панель Scratchpad (Alt+S)",
+        ),
+        (
+            Self::VaultTree,
+            "Дерево Vault",
+            "Показать список заметок Obsidian (Alt+V)",
+        ),
+        (
+            Self::RefreshIndex,
+            "Обновить индекс",
+            "Пересканировать vault и перестроить BM25",
+        ),
+        (
+            Self::SaveAll,
+            "Сохранить всё",
+            "workspace.canvas, заметки и блокнот (Ctrl+S)",
+        ),
+    ];
+}
+
+#[derive(Clone)]
+enum SpotlightItem {
+    Note {
+        rel_path: String,
+        title: String,
+        snippet: String,
+        preview: String,
+        tags: Vec<String>,
+        backlinks: Vec<String>,
+    },
+    Canvas {
+        node_id: NodeId,
+        title: String,
+        snippet: String,
+        kind: &'static str,
+    },
+    Tag {
+        tag: String,
+        count: usize,
+    },
+    Command {
+        command: SpotlightCommand,
+        label: String,
+        description: String,
+    },
+}
+
+impl SpotlightItem {
+    fn title(&self) -> String {
+        match self {
+            Self::Note { title, .. } | Self::Canvas { title, .. } => title.clone(),
+            Self::Tag { tag, .. } => format!("#{tag}"),
+            Self::Command { label, .. } => label.clone(),
+        }
+    }
+
+    fn snippet(&self) -> String {
+        match self {
+            Self::Note { snippet, .. } | Self::Canvas { snippet, .. } => snippet.clone(),
+            Self::Tag { count, .. } => format!("встречается в {count} заметках"),
+            Self::Command { description, .. } => description.clone(),
+        }
+    }
+}
+
+struct SpotlightState {
+    open: bool,
+    query: String,
+    tab: SpotlightTab,
+    selected: usize,
+    activate: bool,
+    focus: bool,
+    ticket: u64,
+    hits: Vec<SearchHit>,
+    hits_query: String,
+    last_sent_query: String,
+    changed_at: Option<Instant>,
+    tag_filter: Option<String>,
+    pending_note: Option<String>,
+}
+
+impl Default for SpotlightState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            tab: SpotlightTab::All,
+            selected: 0,
+            activate: false,
+            focus: false,
+            ticket: 0,
+            hits: Vec::new(),
+            hits_query: String::new(),
+            last_sent_query: String::new(),
+            changed_at: None,
+            tag_filter: None,
+            pending_note: None,
+        }
+    }
 }
 
 impl LmsApp {
@@ -76,6 +252,15 @@ impl LmsApp {
             last_saved_at: None,
             error,
             status: "Инициализация…".to_owned(),
+            watcher: None,
+            watcher_boot: None,
+            index_entries: Vec::new(),
+            index_ticket: 0,
+            vault_tree_open: false,
+            vault_filter: String::new(),
+            vault_selected: None,
+            spotlight: SpotlightState::default(),
+            spotlight_cache: CommonMarkCache::default(),
         }
     }
 
@@ -98,19 +283,46 @@ impl LmsApp {
                     if revision == self.revision {
                         self.saving = false;
                         self.last_saved_at = Some(Instant::now());
-                        self.status = format!("workspace.canvas · {:.1} КБ", bytes as f32 / 1024.0);
+                        self.status =
+                            format!("workspace.canvas · {:.1} КБ", bytes as f32 / 1024.0);
                     }
                 }
                 CoreEvent::NoteSaved { rel, bytes } => {
                     self.status = format!("{rel} · сохранено ({bytes} Б)");
-                    self.clear_note_dirty(&rel);
+                    self.state.clear_notes_dirty(&[rel]);
                 }
                 CoreEvent::ScratchpadSaved { bytes } => {
                     self.scratch_saving = false;
                     self.scratch_saved_at = Some(Instant::now());
                     self.status = format!("Scratchpad · автосохранение ({bytes} Б)");
                 }
-                CoreEvent::SearchResults { .. } | CoreEvent::IndexRefreshed { .. } => {}
+                CoreEvent::SearchResults {
+                    ticket,
+                    hits,
+                    query,
+                } => {
+                    if ticket == self.spotlight.ticket {
+                        self.spotlight.hits = hits;
+                        self.spotlight.hits_query = query;
+                        let len = self.spotlight.hits.len();
+                        if self.spotlight.selected >= len {
+                            self.spotlight.selected = len.saturating_sub(1);
+                        }
+                    }
+                }
+                CoreEvent::IndexRefreshed {
+                    ticket,
+                    entries,
+                    warnings,
+                } => {
+                    if ticket == self.index_ticket {
+                        self.index_entries = entries;
+                        self.status = format!("индекс vault: {} заметок", self.index_entries.len());
+                        if !warnings.is_empty() {
+                            self.error = Some(warnings.join(" · "));
+                        }
+                    }
+                }
                 CoreEvent::Failed { context, message } => {
                     log::warn!("{context}: {message}");
                     self.error = Some(format!("{context}: {message}"));
@@ -121,8 +333,63 @@ impl LmsApp {
         }
     }
 
-    fn clear_note_dirty(&mut self, rel: &str) {
-        self.state.clear_notes_dirty(&[rel.to_owned()]);
+    fn poll_watcher(&mut self) {
+        if let Some(boot) = &self.watcher_boot {
+            match boot.try_recv() {
+                Ok(Ok(watcher)) => {
+                    log::info!("vault watcher started");
+                    self.watcher = Some(watcher);
+                    self.watcher_boot = None;
+                }
+                Ok(Err(error)) => {
+                    log::warn!("vault watcher unavailable: {error}");
+                    self.error = Some(format!("watcher: {error}"));
+                    self.watcher_boot = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    return;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.watcher_boot = None;
+                    return;
+                }
+            }
+        }
+        let signals = self
+            .watcher
+            .as_ref()
+            .map(VaultWatcher::try_recv)
+            .unwrap_or_default();
+        if signals.is_empty() {
+            return;
+        }
+        let Some(root) = self.vault_root.clone() else {
+            return;
+        };
+        for signal in signals {
+            match signal {
+                WatcherSignal::External { rel_paths } => {
+                    self.request_index_refresh();
+                    let rels: Vec<String> = rel_paths
+                        .into_iter()
+                        .filter(|path| path.to_lowercase().ends_with(".md"))
+                        .collect();
+                    if !rels.is_empty() {
+                        self.core.send(CoreRequest::ReadNotes {
+                            root: root.clone(),
+                            rels,
+                        });
+                    }
+                    self.status = "Vault: внешние изменения → переиндексация".to_owned();
+                }
+                WatcherSignal::Internal { count } => {
+                    log::debug!("ignored {count} internal vault events");
+                }
+                WatcherSignal::Error(message) => {
+                    self.error = Some(format!("watcher: {message}"));
+                }
+            }
+        }
     }
 
     fn apply_workspace(
@@ -132,8 +399,7 @@ impl LmsApp {
         notes: Vec<NotePayload>,
         scratchpad: Option<String>,
         warnings: Vec<String>,
-    ) {
-        if !warnings.is_empty() {
+    ) {        if !warnings.is_empty() {
             self.error = Some(warnings.join(" · "));
         }
         self.vault_root = Some(root.clone());
@@ -141,7 +407,8 @@ impl LmsApp {
 
         match canvas {
             Some(doc) => {
-                let rels: Vec<String> = doc.nodes.iter().filter_map(|node| node.file.clone()).collect();
+                let rels: Vec<String> =
+                    doc.nodes.iter().filter_map(|node| node.file.clone()).collect();
                 self.state.set_doc(doc);
                 self.state.ensure_scratchpad();
                 if let Some(scratchpad) = scratchpad {
@@ -162,7 +429,8 @@ impl LmsApp {
                     .filter(|rel| !loaded.contains(rel.as_str()))
                     .collect();
                 if !missing.is_empty() {
-                    self.core.send(CoreRequest::ReadNotes { root, rels: missing });
+                    self.core
+                        .send(CoreRequest::ReadNotes { root: root.clone(), rels: missing });
                 }
                 self.status = "workspace.canvas загружен".to_owned();
             }
@@ -180,25 +448,425 @@ impl LmsApp {
         self.last_scratch_text = self.state.scratchpad_text().to_owned();
         self.pending_fit = true;
         self.doc_dirty_since = Some(Instant::now());
+        self.start_watcher(root);
+        self.request_index_refresh();
     }
 
-    fn take_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::S)) {
+    fn start_watcher(&mut self, root: PathBuf) {
+        let registry = self.core.registry();
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let spawned = std::thread::Builder::new()
+            .name("lms-watcher-boot".to_owned())
+            .spawn(move || {
+                let result = VaultWatcher::start(&root, registry).map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            });
+        match spawned {
+            Ok(_) => self.watcher_boot = Some(receiver),
+            Err(error) => {
+                log::warn!("vault watcher thread unavailable: {error}");
+                self.error = Some(format!("watcher: {error}"));
+            }
+        }
+    }
+
+    fn request_index_refresh(&mut self) {
+        let Some(root) = self.vault_root.clone() else {
+            return;
+        };
+        self.index_ticket = self.index_ticket.wrapping_add(1);
+        self.core.send(CoreRequest::RefreshIndex {
+            root,
+            ticket: self.index_ticket,
+        });
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.workspace_loaded {
+            return;
+        }
+        let ctrl_space =
+            ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space));
+        let ctrl_k = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
+        if ctrl_space || ctrl_k {
+            if self.spotlight.open {
+                self.close_spotlight();
+            } else {
+                self.open_spotlight();
+            }
+        }
+
+        if self.spotlight.open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.close_spotlight();
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                self.spotlight.tab = self.spotlight.tab.next();
+                self.spotlight.selected = 0;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                self.spotlight.selected = self.spotlight.selected.saturating_add(1);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.spotlight.selected = self.spotlight.selected.saturating_sub(1);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                self.spotlight.activate = true;
+            }
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::S)) {
             self.scratchpad_open = !self.scratchpad_open;
             self.state.ensure_scratchpad();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::V)) {
+            self.vault_tree_open = !self.vault_tree_open;
+            if self.vault_tree_open && self.index_entries.is_empty() {
+                self.request_index_refresh();
+            }
+        }
+        let slash = !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash));
+        if slash {
+            self.open_spotlight();
         }
     }
 
     fn take_save_shortcut(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save_all();
         }
     }
 
-    fn save_all(&mut self) {
-        self.send_save_canvas();
-        self.send_dirty_notes();
-        self.send_scratchpad();
+    fn open_spotlight(&mut self) {
+        self.spotlight.open = true;
+        self.spotlight.focus = true;
+        self.spotlight.query.clear();
+        self.spotlight.tab = SpotlightTab::All;
+        self.spotlight.selected = 0;
+        self.spotlight.hits.clear();
+        self.spotlight.hits_query.clear();
+        self.spotlight.last_sent_query.clear();
+        self.spotlight.changed_at = None;
+        self.spotlight.tag_filter = None;
+        self.request_spotlight_search(true);
+    }
+
+    fn close_spotlight(&mut self) {
+        self.spotlight.open = false;
+        self.spotlight.activate = false;
+    }
+
+    fn request_spotlight_search(&mut self, force: bool) {
+        if !self.spotlight.open {
+            return;
+        }
+        let query = self.spotlight.query.clone();
+        let trimmed = query.trim();
+        let prefix = trimmed.chars().next();
+        if matches!(prefix, Some('@') | Some('>')) {
+            self.spotlight.last_sent_query = query;
+            return;
+        }
+        if !force && query == self.spotlight.last_sent_query {
+            return;
+        }
+        let Some(root) = self.vault_root.clone() else {
+            return;
+        };
+        self.spotlight.ticket = self.spotlight.ticket.wrapping_add(1);
+        self.spotlight.last_sent_query = query.clone();
+        self.spotlight.changed_at = None;
+        self.core.send(CoreRequest::Search {
+            root,
+            query,
+            limit: 48,
+            ticket: self.spotlight.ticket,
+        });
+    }
+
+    fn tick_spotlight_search(&mut self, ctx: &egui::Context) {
+        if !self.spotlight.open || self.spotlight.query == self.spotlight.last_sent_query {
+            return;
+        }
+        if self
+            .spotlight
+            .changed_at
+            .is_some_and(|changed| changed.elapsed().as_millis() >= 90)
+        {
+            self.request_spotlight_search(false);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(110));
+        }
+    }
+
+    fn spotlight_items(&self) -> Vec<SpotlightItem> {
+        let raw = self.spotlight.query.trim();
+        let (mode, needle) = split_spotlight_query(raw);
+        let needle_lower = needle.to_lowercase();
+        let tab = self.spotlight.tab;
+
+        let want_tags = mode == Some('#') || (mode.is_none() && tab == SpotlightTab::Tags);
+        let want_commands =
+            mode == Some('>') || (mode.is_none() && tab == SpotlightTab::Commands);
+        let want_canvas =
+            mode == Some('@') || (mode.is_none() && matches!(tab, SpotlightTab::All | SpotlightTab::Canvas));
+        let want_notes = mode.is_none() && matches!(tab, SpotlightTab::All | SpotlightTab::Notes);
+
+        let mut items = Vec::new();
+        if want_commands {
+            items.extend(self.command_items(&needle_lower));
+            return items;
+        }
+        if want_tags {
+            items.extend(self.tag_items(&needle_lower));
+            return items;
+        }
+        if want_notes {
+            items.extend(self.note_items(&needle_lower));
+        }
+        if want_canvas {
+            items.extend(self.canvas_items(&needle_lower));
+        }
+        items.truncate(32);
+        items
+    }
+
+    fn note_items(&self, needle: &str) -> Vec<SpotlightItem> {
+        let sent = self.spotlight.last_sent_query.trim();
+        let tagged = self.spotlight.tag_filter.is_some();
+        let ready = !tagged && self.spotlight.hits_query.trim() == sent;
+        let mut items: Vec<SpotlightItem> = Vec::new();
+
+        if ready {
+            for hit in &self.spotlight.hits {
+                items.push(SpotlightItem::Note {
+                    rel_path: hit.rel_path.clone(),
+                    title: hit.title.clone(),
+                    snippet: hit.snippet.clone(),
+                    preview: hit.preview.clone(),
+                    tags: hit.tags.clone(),
+                    backlinks: hit.backlinks.clone(),
+                });
+                if items.len() >= 24 {
+                    break;
+                }
+            }
+        }
+
+        if items.is_empty() {
+            for entry in &self.index_entries {
+                if let Some(filter) = &self.spotlight.tag_filter {
+                    if !entry
+                        .tags
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(filter))
+                    {
+                        continue;
+                    }
+                }
+                if !needle.is_empty()
+                    && !entry.title.to_lowercase().contains(needle)
+                    && !entry.rel_path.to_lowercase().contains(needle)
+                {
+                    continue;
+                }
+                items.push(SpotlightItem::Note {
+                    rel_path: entry.rel_path.clone(),
+                    title: entry.title.clone(),
+                    snippet: if entry.tags.is_empty() {
+                        entry.rel_path.clone()
+                    } else {
+                        entry.tags.iter().map(|tag| format!("#{tag}")).collect::<Vec<_>>().join(" · ")
+                    },
+                    preview: String::new(),
+                    tags: entry.tags.clone(),
+                    backlinks: entry.backlinks.clone(),
+                });
+                if items.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        items
+    }
+
+    fn canvas_items(&self, needle: &str) -> Vec<SpotlightItem> {
+        let mut items = Vec::new();
+        for node in self.state.doc.nodes.iter().rev() {
+            let title = node.title();
+            let body = node
+                .text
+                .as_deref()
+                .or_else(|| self.state.runtime.get(&node.id).map(|rt| rt.text.as_str()))
+                .unwrap_or_default();
+            if !needle.is_empty()
+                && !title.to_lowercase().contains(needle)
+                && !body.to_lowercase().contains(needle)
+            {
+                continue;
+            }
+            let snippet: String = body
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect();
+            items.push(SpotlightItem::Canvas {
+                node_id: node.id.clone(),
+                title,
+                snippet,
+                kind: if node.is_scratchpad() {
+                    "scratchpad"
+                } else if node.is_markdown() {
+                    "markdown"
+                } else {
+                    "card"
+                },
+            });
+            if items.len() >= 16 {
+                break;
+            }
+        }
+        items
+    }
+
+    fn tag_items(&self, needle: &str) -> Vec<SpotlightItem> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in &self.index_entries {
+            for tag in &entry.tags {
+                if needle.is_empty() || tag.to_lowercase().starts_with(needle) {
+                    *counts.entry(tag.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut tags: Vec<(String, usize)> = counts.into_iter().collect();
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        tags.truncate(40);
+        tags.into_iter()
+            .map(|(tag, count)| SpotlightItem::Tag { tag, count })
+            .collect()
+    }
+
+    fn command_items(&self, needle: &str) -> Vec<SpotlightItem> {
+        SpotlightCommand::ALL
+            .iter()
+            .filter(|(_, label, description)| {
+                needle.is_empty()
+                    || label.to_lowercase().contains(needle)
+                    || description.to_lowercase().contains(needle)
+            })
+            .map(|(command, label, description)| SpotlightItem::Command {
+                command: *command,
+                label: (*label).to_owned(),
+                description: (*description).to_owned(),
+            })
+            .collect()
+    }
+
+    fn activate_spotlight(&mut self, item: SpotlightItem) {
+        match item {
+            SpotlightItem::Note { rel_path, .. } => {
+                self.open_note(&rel_path);
+                self.close_spotlight();
+            }
+            SpotlightItem::Canvas { node_id, .. } => {
+                self.state.select_node(&node_id, true);
+                self.close_spotlight();
+            }
+            SpotlightItem::Tag { tag, .. } => {
+                self.spotlight.tag_filter = Some(tag.clone());
+                self.spotlight.query.clear();
+                self.spotlight.tab = SpotlightTab::Notes;
+                self.spotlight.selected = 0;
+                self.spotlight.hits.clear();
+                self.spotlight.hits_query.clear();
+                self.spotlight.last_sent_query.clear();
+                self.spotlight.changed_at = None;
+                self.status = format!("фильтр по тегу #{tag}");
+            }
+            SpotlightItem::Command { command, .. } => {
+                self.run_command(command);
+                self.close_spotlight();
+            }
+        }
+    }
+
+    fn run_command(&mut self, command: SpotlightCommand) {
+        match command {
+            SpotlightCommand::NewCard => {
+                self.state.add_text_card_centered();
+            }
+            SpotlightCommand::FitCanvas => self.state.fit_camera(),
+            SpotlightCommand::Scratchpad => {
+                self.scratchpad_open = true;
+                self.state.ensure_scratchpad();
+            }
+            SpotlightCommand::VaultTree => {
+                self.vault_tree_open = true;
+                if self.index_entries.is_empty() {
+                    self.request_index_refresh();
+                }
+            }
+            SpotlightCommand::RefreshIndex => self.request_index_refresh(),
+            SpotlightCommand::SaveAll => self.save_all(),
+        }
+    }
+
+    fn open_note(&mut self, rel_path: &str) {
+        if let Some(node) = self
+            .state
+            .doc
+            .nodes
+            .iter()
+            .find(|node| node.file.as_deref() == Some(rel_path))
+        {
+            let id = node.id.clone();
+            self.state.select_node(&id, true);
+            self.vault_selected = Some(rel_path.to_owned());
+            return;
+        }
+        let Some(root) = self.vault_root.clone() else {
+            return;
+        };
+        let center = self.state.viewport_center_world();
+        let id = self.state.add_markdown_card(rel_path.to_owned(), center);
+        self.state.select_node(&id, true);
+        self.vault_selected = Some(rel_path.to_owned());
+        self.core.send(CoreRequest::ReadNotes {
+            root,
+            rels: vec![rel_path.to_owned()],
+        });
+        self.status = format!("открыта заметка {rel_path}");
+    }
+
+    fn promote_scratchpad(&mut self) {
+        let text = self.state.scratchpad_text().to_owned();
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(root) = self.vault_root.clone() else {
+            return;
+        };
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let rel_path = format!("Scratchpad/{}-{stamp}.md", slugify(&text));
+        self.core.send(CoreRequest::WriteNote {
+            root,
+            rel: rel_path.clone(),
+            text: text.clone(),
+        });
+        let center = self.state.viewport_center_world();
+        let id = self.state.add_markdown_card(rel_path.clone(), center);
+        self.state.apply_note_text(&rel_path, &text);
+        self.state.select_node(&id, true);
+        self.request_index_refresh();
+        self.status = format!("Promote → {rel_path}");
     }
 
     fn send_save_canvas(&mut self) {
@@ -225,7 +893,8 @@ impl LmsApp {
             return;
         }
         for (rel, text) in notes {
-            self.core.send(CoreRequest::WriteNote { root: root.clone(), rel, text });
+            self.core
+                .send(CoreRequest::WriteNote { root: root.clone(), rel, text });
         }
     }
 
@@ -241,8 +910,13 @@ impl LmsApp {
         self.scratch_saving = true;
     }
 
+    fn save_all(&mut self) {
+        self.send_save_canvas();
+        self.send_dirty_notes();
+        self.send_scratchpad();
+    }
+
     fn autosave(&mut self, ctx: &egui::Context) {
-        // Canvas document.
         if self.state.dirty {
             let since = *self.doc_dirty_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= SAVE_DEBOUNCE && !self.saving {
@@ -252,7 +926,6 @@ impl LmsApp {
             self.doc_dirty_since = None;
         }
 
-        // Scratchpad text (also detects edits made inside the canvas card).
         let current = self.state.scratchpad_text().to_owned();
         if current != self.last_scratch_text {
             self.last_scratch_text = current;
@@ -266,6 +939,10 @@ impl LmsApp {
 
         if self.state.dirty || self.saving || self.scratch_saving {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if self.watcher.is_some() || self.watcher_boot.is_some() {
+            // Poll external vault changes even while the app is idle.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 
@@ -307,6 +984,16 @@ impl LmsApp {
                 {
                     self.scratchpad_open = !self.scratchpad_open;
                     self.state.ensure_scratchpad();
+                }
+                if ui
+                    .button("Vault")
+                    .on_hover_text("Alt+V — дерево заметок")
+                    .clicked()
+                {
+                    self.vault_tree_open = !self.vault_tree_open;
+                    if self.vault_tree_open && self.index_entries.is_empty() {
+                        self.request_index_refresh();
+                    }
                 }
                 if ui
                     .button("Вписать")
@@ -370,8 +1057,8 @@ impl LmsApp {
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{} / {} узлов · {} видимых",
-                        stats.total_nodes, stats.total_nodes, stats.visible_nodes
+                        "{} узлов · {} видимых",
+                        stats.total_nodes, stats.visible_nodes
                     ))
                     .small()
                     .color(palette.text_faint),
@@ -419,7 +1106,7 @@ impl LmsApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let response = ui.add_sized(
-                        [available.x, (available.y - 54.0).max(64.0)],
+                        [available.x.max(48.0), (available.y - 84.0).max(64.0)],
                         TextEdit::multiline(text)
                             .frame(Frame::NONE)
                             .desired_width(f32::INFINITY)
@@ -435,7 +1122,19 @@ impl LmsApp {
         ui.separator();
         let text = self.state.scratchpad_text().to_owned();
         let lines = text.lines().count();
+        let mut promote = false;
         ui.horizontal(|ui| {
+            let promote_response = ui
+                .add_enabled(
+                    !text.trim().is_empty(),
+                    egui::Button::new("→ В заметку")
+                        .small()
+                        .fill(palette.accent.gamma_multiply(0.22)),
+                )
+                .on_hover_text("Promote to Note: создать .md в vault");
+            if promote_response.clicked() {
+                promote = true;
+            }
             ui.label(
                 RichText::new(format!("{} символов · {} строк", text.chars().count(), lines))
                     .small()
@@ -455,6 +1154,452 @@ impl LmsApp {
                 ui.label(RichText::new(label).small().color(color));
             });
         });
+        if promote {
+            self.promote_scratchpad();
+        }
+    }
+
+    fn vault_tree_panel(&mut self, ui: &mut egui::Ui, close_requested: &mut bool) {
+        let palette = self.state.palette;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Vault").strong().color(palette.text));
+            ui.label(
+                RichText::new(format!("{} заметок", self.index_entries.len()))
+                    .small()
+                    .color(palette.text_faint),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("×").clicked() {
+                    *close_requested = true;
+                }
+                if ui.small_button("⟳").on_hover_text("Переиндексировать").clicked() {
+                    self.request_index_refresh();
+                }
+            });
+        });
+        ui.add(
+            TextEdit::singleline(&mut self.vault_filter)
+                .hint_text("Фильтр заметок…")
+                .desired_width(f32::INFINITY),
+        );
+        ui.separator();
+
+        if self.index_entries.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Индексация vault…").small().color(palette.text_weak));
+            });
+            return;
+        }
+
+        let needle = self.vault_filter.to_lowercase();
+        let mut groups: BTreeMap<String, Vec<IndexEntry>> = BTreeMap::new();
+        for entry in &self.index_entries {
+            if !needle.is_empty()
+                && !entry.title.to_lowercase().contains(&needle)
+                && !entry.rel_path.to_lowercase().contains(&needle)
+                && !entry
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(&needle))
+            {
+                continue;
+            }
+            let dir = entry
+                .rel_path
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.to_owned())
+                .unwrap_or_else(|| "(root)".to_owned());
+            groups.entry(dir).or_default().push(entry.clone());
+        }
+
+        let mut selected = self.vault_selected.clone();
+        ScrollArea::vertical()
+            .id_salt("lms-vault-tree")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (dir, entries) in groups {
+                    egui::CollapsingHeader::new(RichText::new(dir).small().color(palette.text_weak))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for entry in entries {
+                                let is_selected = selected.as_deref() == Some(entry.rel_path.as_str());
+                                let response = ui.selectable_label(
+                                    is_selected,
+                                    RichText::new(&entry.title).color(palette.text),
+                                );
+                                let response = response.on_hover_text(format!(
+                                    "{}\n#{}",
+                                    entry.rel_path,
+                                    entry.tags.join(" #")
+                                ));
+                                if response.clicked() {
+                                    selected = Some(entry.rel_path.clone());
+                                    self.open_note(&entry.rel_path);
+                                }
+                                if !entry.tags.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            entry
+                                                .tags
+                                                .iter()
+                                                .map(|tag| format!("#{tag}"))
+                                                .collect::<Vec<_>>()
+                                                .join(" "),
+                                        )
+                                        .small()
+                                        .color(palette.text_faint),
+                                    );
+                                }
+                            }
+                        });
+                }
+            });
+        self.vault_selected = selected;
+    }
+
+    fn show_spotlight(&mut self, ctx: &egui::Context) {
+        if !self.spotlight.open {
+            return;
+        }
+        let palette = self.state.palette;
+        let mut close = false;
+
+        let modal = egui::Modal::new(Id::unique("lms-spotlight"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(16, 20, 27))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(48, 58, 78)))
+                    .corner_radius(CornerRadius::same(12)),
+            )
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_width(900.0);
+                        ui.set_max_height(560.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("⌕").size(20.0).color(palette.accent),
+                            );
+                            let response = ui.add(
+                                TextEdit::singleline(&mut self.spotlight.query)
+                                    .hint_text(
+                                        "Поиск: заметки · @ карточки холста · # теги · > команды",
+                                    )
+                                    .desired_width(ui.available_width() - 70.0),
+                            );
+                            if std::mem::take(&mut self.spotlight.focus) {
+                                response.request_focus();
+                            }
+                            if response.changed() {
+                                self.spotlight.changed_at = Some(Instant::now());
+                                self.spotlight.selected = 0;
+                            }
+                            ui.label(
+                                RichText::new("Esc")
+                                    .small()
+                                    .monospace()
+                                    .color(palette.text_faint),
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for tab in SpotlightTab::ORDER {
+                                if ui
+                                    .selectable_label(
+                                        self.spotlight.tab == tab,
+                                        RichText::new(tab.label()).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.spotlight.tab = tab;
+                                    self.spotlight.selected = 0;
+                                }
+                            }
+                            if let Some(tag) = self.spotlight.tag_filter.clone() {
+                                if ui
+                                    .small_button(format!("#{tag}  ×"))
+                                    .on_hover_text("Сбросить фильтр по тегу")
+                                    .clicked()
+                                {
+                                    self.spotlight.tag_filter = None;
+                                    self.spotlight.selected = 0;
+                                    self.spotlight.last_sent_query.clear();
+                                    self.request_spotlight_search(true);
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("Tab — фильтр · ↑↓ — выбор · Enter — открыть")
+                                        .small()
+                                        .color(palette.text_faint),
+                                );
+                            });
+                        });
+                        ui.separator();
+
+                        let items = self.spotlight_items();
+                        if self.spotlight.selected >= items.len() {
+                            self.spotlight.selected = items.len().saturating_sub(1);
+                        }
+                        let selected = self.spotlight.selected;
+
+                        ui.columns(2, |columns| {
+                            let (left_columns, right_columns) = columns.split_at_mut(1);
+                            let left = &mut left_columns[0];
+                            let right = &mut right_columns[0];
+                            left.set_width(430.0);
+                            right.set_width(430.0);
+
+                            ScrollArea::vertical()
+                                .id_salt("lms-spotlight-results")
+                                .max_height(420.0)
+                                .auto_shrink([false, false])
+                                .show(left, |ui| {
+                                    if items.is_empty() {
+                                        ui.label(
+                                            RichText::new("Ничего не найдено")
+                                                .color(palette.text_weak),
+                                        );
+                                        return;
+                                    }
+                                    let needles = spotlight_needles(&self.spotlight.query);
+                                    for (index, item) in items.iter().enumerate() {
+                                        let mut job = LayoutJob::default();
+                                        job.wrap.max_width = 360.0;
+                                        let title_format = TextFormat {
+                                            font_id: FontId::proportional(13.5),
+                                            color: palette.text,
+                                            ..Default::default()
+                                        };
+                                        let snippet_format = TextFormat {
+                                            font_id: FontId::proportional(11.5),
+                                            color: palette.text_weak,
+                                            ..Default::default()
+                                        };
+                                        let highlight_format = TextFormat {
+                                            font_id: FontId::proportional(13.0),
+                                            color: Color32::WHITE,
+                                            background: Color32::from_rgba_unmultiplied(
+                                                124, 140, 255, 95,
+                                            ),
+                                            ..Default::default()
+                                        };
+                                        append_highlighted(
+                                            &mut job,
+                                            &item.title(),
+                                            &needles,
+                                            &title_format,
+                                            &highlight_format,
+                                        );
+                                        let snippet = item.snippet();
+                                        if !snippet.is_empty() {
+                                            job.append("\n", 0.0, snippet_format.clone());
+                                            append_highlighted(
+                                                &mut job,
+                                                &snippet,
+                                                &needles,
+                                                &snippet_format,
+                                                &highlight_format,
+                                            );
+                                        }
+                                        let response = ui.selectable_label(
+                                            index == selected,
+                                            WidgetText::from(job),
+                                        );
+                                        if response.clicked() {
+                                            self.spotlight.selected = index;
+                                            self.spotlight.activate = true;
+                                        }
+                                    }
+                                });
+
+                            right.separator();
+                            if let Some(item) = items.get(selected) {
+                                self.draw_spotlight_preview(right, item);
+                            } else {
+                                right.label(
+                                    RichText::new("Нет выбранного элемента")
+                                        .small()
+                                        .color(palette.text_faint),
+                                );
+                            }
+                        });
+
+                        if self.spotlight.activate {
+                            self.spotlight.activate = false;
+                            if let Some(item) = items.get(self.spotlight.selected).cloned() {
+                                self.activate_spotlight(item);
+                            }
+                        }
+                    });
+            });
+
+        if modal.backdrop_response.clicked() {
+            close = true;
+        }
+        if close {
+            self.close_spotlight();
+        }
+        if let Some(rel) = self.spotlight.pending_note.take() {
+            self.open_note(&rel);
+            self.close_spotlight();
+        }
+    }
+
+    fn draw_spotlight_preview(&mut self, ui: &mut egui::Ui, item: &SpotlightItem) {
+        let palette = self.state.palette;
+        match item {
+            SpotlightItem::Note {
+                rel_path,
+                title,
+                preview,
+                tags,
+                backlinks,
+                ..
+            } => {
+                ui.label(RichText::new(title).strong().color(palette.text));
+                ui.label(
+                    RichText::new(rel_path)
+                        .small()
+                        .monospace()
+                        .color(palette.text_faint),
+                );
+                if !tags.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            tags.iter()
+                                .map(|tag| format!("#{tag}"))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        )
+                        .small()
+                        .color(palette.accent_scratch),
+                    );
+                }
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt("lms-spotlight-preview")
+                    .max_height(260.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if preview.is_empty() {
+                            ui.label(
+                                RichText::new("Markdown-превью загружается…")
+                                    .small()
+                                    .color(palette.text_faint),
+                            );
+                        } else {
+                            CommonMarkViewer::new().show(ui, &mut self.spotlight_cache, preview);
+                        }
+                    });
+                if !backlinks.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Обратные ссылки · {}", backlinks.len()))
+                            .small()
+                            .color(palette.text_weak),
+                    );
+                    ScrollArea::vertical()
+                        .id_salt("lms-spotlight-backlinks")
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for backlink in backlinks {
+                                if ui
+                                    .link(RichText::new(backlink).small())
+                                    .clicked()
+                                {
+                                    self.spotlight.pending_note = Some(backlink.clone());
+                                }
+                            }
+                        });
+                }
+            }
+            SpotlightItem::Canvas {
+                node_id,
+                title,
+                snippet,
+                kind,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).strong().color(palette.text));
+                    ui.label(
+                        RichText::new(*kind)
+                            .small()
+                            .monospace()
+                            .color(palette.accent),
+                    );
+                });
+                let camera = self.state.camera.clone();
+                draw_radar(
+                    ui,
+                    &self.state.doc,
+                    &camera,
+                    &self.state.viewport(),
+                    node_id,
+                    &palette,
+                );
+                if let Some(node) = self.state.doc.node(node_id) {
+                    ui.label(
+                        RichText::new(format!(
+                            "x {:.0} · y {:.0} · {:.0}×{:.0}",
+                            node.x, node.y, node.width, node.height
+                        ))
+                        .small()
+                        .monospace()
+                        .color(palette.text_faint),
+                    );
+                }
+                if !snippet.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new(snippet).small().color(palette.text_weak));
+                }
+                ui.add_space(6.0);
+                if ui
+                    .button("Перелететь к карточке")
+                    .on_hover_text("Плавный полёт камеры + подсветка")
+                    .clicked()
+                {
+                    self.state.select_node(node_id, true);
+                    self.close_spotlight();
+                }
+            }
+            SpotlightItem::Tag { tag, count } => {
+                ui.label(
+                    RichText::new(format!("#{tag}"))
+                        .strong()
+                        .color(palette.accent_scratch),
+                );
+                ui.label(
+                    RichText::new(format!("{count} заметок с этим тегом"))
+                        .small()
+                        .color(palette.text_weak),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new("Enter — показать заметки с тегом")
+                        .small()
+                        .color(palette.text_faint),
+                );
+            }
+            SpotlightItem::Command {
+                label, description, ..
+            } => {
+                ui.label(RichText::new(label).strong().color(palette.text));
+                ui.add_space(4.0);
+                ui.label(RichText::new(description).color(palette.text_weak));
+                ui.separator();
+                ui.label(
+                    RichText::new("Enter — выполнить команду")
+                        .small()
+                        .color(palette.text_faint),
+                );
+            }
+        }
     }
 }
 
@@ -462,7 +1607,8 @@ impl eframe::App for LmsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_core();
-        self.take_shortcuts(&ctx);
+        self.poll_watcher();
+        self.handle_shortcuts(&ctx);
 
         egui::Panel::top("lms-top")
             .resizable(false)
@@ -500,6 +1646,22 @@ impl eframe::App for LmsApp {
             });
         self.scratchpad_open = scratchpad_open && !close_scratchpad;
 
+        let mut tree_open = self.vault_tree_open;
+        let mut close_tree = false;
+        egui::Panel::left("lms-vault-tree")
+            .resizable(true)
+            .default_size(300.0)
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(14, 18, 24))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 37, 49))),
+            )
+            .show_collapsible(ui, &mut tree_open, |ui| {
+                self.vault_tree_panel(ui, &mut close_tree)
+            });
+        self.vault_tree_open = tree_open && !close_tree;
+
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.state.ui(ui);
             if !self.workspace_loaded {
@@ -521,6 +1683,8 @@ impl eframe::App for LmsApp {
         }
 
         self.take_save_shortcut(&ctx);
+        self.tick_spotlight_search(&ctx);
+        self.show_spotlight(&ctx);
         self.autosave(&ctx);
     }
 
@@ -534,11 +1698,7 @@ impl eframe::App for LmsApp {
         let registry = self.core.registry();
         let _ = vault.write_canvas(&self.state.doc, registry.as_ref());
         let scratchpad = self.state.scratchpad_text().to_owned();
-        let _ = vault.write_text_atomic(
-            ".lms/scratchpad.md",
-            &scratchpad,
-            registry.as_ref(),
-        );
+        let _ = vault.write_text_atomic(".lms/scratchpad.md", &scratchpad, registry.as_ref());
         for (rel, text) in self.state.dirty_notes() {
             let _ = vault.write_text_atomic(&rel, &text, registry.as_ref());
         }
@@ -547,6 +1707,181 @@ impl eframe::App for LmsApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         Color32::from_rgb(11, 13, 18).to_normalized_gamma_f32()
     }
+}
+
+fn split_spotlight_query(raw: &str) -> (Option<char>, &str) {
+    let trimmed = raw.trim();
+    match trimmed.chars().next() {
+        Some(mode @ ('@' | '#' | '>')) => (Some(mode), trimmed[mode.len_utf8()..].trim()),
+        _ => (None, trimmed),
+    }
+}
+
+fn spotlight_needles(query: &str) -> Vec<String> {
+    let (_, needle) = split_spotlight_query(query);
+    needle
+        .split_whitespace()
+        .filter(|term| term.chars().count() >= 2)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn append_highlighted(
+    job: &mut LayoutJob,
+    text: &str,
+    needles: &[String],
+    normal: &TextFormat,
+    highlight: &TextFormat,
+) {
+    let ranges = highlight_ranges(text, needles);
+    if ranges.is_empty() {
+        job.append(text, 0.0, normal.clone());
+        return;
+    }
+    let mut cursor = 0usize;
+    for (start, end) in ranges {
+        if start > cursor {
+            job.append(&text[cursor..start], 0.0, normal.clone());
+        }
+        job.append(&text[start..end], 0.0, highlight.clone());
+        cursor = end;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0, normal.clone());
+    }
+}
+
+fn highlight_ranges(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
+    let lower = text.to_lowercase();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for needle in needles {
+        let needle = needle.trim().to_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while search_from < lower.len() {
+            let Some(offset) = lower[search_from..].find(&needle) else {
+                break;
+            };
+            let start = search_from + offset;
+            let end = (start + needle.len()).min(lower.len());
+            let pre_chars = lower[..start].chars().count();
+            let match_chars = lower[start..end].chars().count();
+            let original_start = char_to_byte(text, pre_chars);
+            let original_end = char_to_byte(text, pre_chars + match_chars);
+            if original_start < original_end {
+                ranges.push((original_start, original_end));
+            }
+            search_from = end.max(start + 1);
+        }
+    }
+    ranges.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+fn draw_radar(
+    ui: &mut Ui,
+    doc: &CanvasFile,
+    camera: &lms_canvas::Camera,
+    viewport: &Rect,
+    target: &NodeId,
+    palette: &Palette,
+) {
+    let width = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 220.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(8), palette.card_bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, palette.card_border),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(12.0);
+    if inner.width() < 20.0 || inner.height() < 20.0 {
+        return;
+    }
+    let bounds = {
+        let mut bounds = doc
+            .bounds()
+            .unwrap_or_else(|| WorldRect::from_xywh(-500.0, -500.0, 1000.0, 1000.0));
+        if let Some(node) = doc.node(target) {
+            bounds = bounds.union(&node.world_rect());
+        }
+        bounds
+    };
+    let world = minimap::padded_world(bounds.expand(120.0), inner);
+
+    for node in &doc.nodes {
+        let map_rect = node.world_rect();
+        let min = minimap::world_to_map(world, inner, map_rect.min);
+        let max = minimap::world_to_map(world, inner, map_rect.max);
+        let color = if &node.id == target {
+            palette.highlight
+        } else if node.node_type == lms_types::NodeType::Group {
+            palette.minimap_group
+        } else {
+            palette.minimap_node
+        };
+        painter.rect_filled(
+            Rect::from_min_max(min, max).intersect(inner),
+            CornerRadius::same(1),
+            color,
+        );
+    }
+
+    let view = camera.visible_world(*viewport);
+    let view_min = minimap::world_to_map(world, inner, view.min);
+    let view_max = minimap::world_to_map(world, inner, view.max);
+    painter.rect_stroke(
+        Rect::from_min_max(view_min, view_max).intersect(inner),
+        CornerRadius::same(2),
+        Stroke::new(1.5, palette.minimap_viewport),
+        StrokeKind::Inside,
+    );
+
+    if let Some(node) = doc.node(target) {
+        let center = minimap::world_to_map(world, inner, node.world_rect().center());
+        painter.line_segment(
+            [
+                egui::pos2(center.x - 6.0, center.y),
+                egui::pos2(center.x + 6.0, center.y),
+            ],
+            Stroke::new(1.0, palette.highlight),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(center.x, center.y - 6.0),
+                egui::pos2(center.x, center.y + 6.0),
+            ],
+            Stroke::new(1.0, palette.highlight),
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
+        Align2::LEFT_TOP,
+        "RADAR",
+        FontId::monospace(9.0),
+        palette.text_faint,
+    );
 }
 
 fn resolve_vault_root() -> PathBuf {
@@ -609,4 +1944,215 @@ fn scaffold_canvas(
     }
 
     (doc, content)
+}
+
+fn slugify(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Заметка");
+    let mut cleaned = String::new();
+    for ch in line.chars().take(48) {
+        let mapped = if ch.is_alphanumeric() || ch == '_' { ch } else { '-' };
+        if mapped == '-' {
+            if !cleaned.ends_with('-') {
+                cleaned.push('-');
+            }
+        } else {
+            cleaned.push(mapped);
+        }
+    }
+    let slug = cleaned.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "Заметка".to_owned()
+    } else {
+        slug
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lms_types::NodeType;
+
+    fn test_app(ctx: &egui::Context) -> LmsApp {
+        let mut state = CanvasState::new();
+        let mut doc = CanvasFile::new_empty();
+        doc.nodes.push(CanvasNode::new_scratchpad(
+            NodeId::new("scratch-test").expect("id"),
+            -420.0,
+            -240.0,
+            340.0,
+            300.0,
+            "# Мысли",
+        ));
+        doc.nodes.push(CanvasNode::new_markdown(
+            NodeId::new("note-test").expect("id"),
+            "План_MVP.md",
+            0.0,
+            -240.0,
+            420.0,
+            340.0,
+        ));
+        state.set_doc(doc);
+        state.apply_note_text("План_MVP.md", "# План MVP\n\n- Canvas\n- Spotlight");
+
+        let hits = vec![SearchHit {
+            rel_path: "План_MVP.md".to_owned(),
+            title: "План MVP".to_owned(),
+            score: 1.0,
+            snippet: "Spatial Canvas и Spotlight".to_owned(),
+            matched_terms: vec!["план".to_owned()],
+            tags: vec!["план".to_owned()],
+            backlinks: vec!["Архитектура_ядра.md".to_owned()],
+            preview: "# План MVP\n\n**Canvas** и *Spotlight*".to_owned(),
+        }];
+        let entries = vec![IndexEntry {
+            rel_path: "План_MVP.md".to_owned(),
+            title: "План MVP".to_owned(),
+            tags: vec!["план".to_owned()],
+            links: Vec::new(),
+            backlinks: Vec::new(),
+            word_count: 12,
+        }];
+
+        let mut spotlight = SpotlightState::default();
+        spotlight.open = true;
+        spotlight.query = "план".to_owned();
+        spotlight.hits = hits;
+        spotlight.hits_query = "план".to_owned();
+        spotlight.last_sent_query = "план".to_owned();
+
+        LmsApp {
+            state,
+            core: CoreBridge::new(ctx.clone()),
+            fonts: FontReport::default(),
+            vault_root: Some(PathBuf::from(".")),
+            requested_root: PathBuf::from("."),
+            workspace_loaded: true,
+            pending_fit: false,
+            scratchpad_open: false,
+            last_scratch_text: String::new(),
+            doc_dirty_since: None,
+            scratch_dirty_since: None,
+            scratch_saving: false,
+            scratch_saved_at: None,
+            revision: 0,
+            saving: false,
+            last_saved_at: None,
+            error: None,
+            status: String::new(),
+            watcher: None,
+            watcher_boot: None,
+            index_entries: entries,
+            index_ticket: 0,
+            vault_tree_open: false,
+            vault_filter: String::new(),
+            vault_selected: None,
+            spotlight,
+            spotlight_cache: CommonMarkCache::default(),
+        }
+    }
+
+    #[test]
+    fn spotlight_renders_every_tab_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        assert_eq!(app.state.doc.nodes.len(), 2);
+        assert_eq!(app.state.doc.nodes[0].node_type, NodeType::Text);
+
+        for tab in SpotlightTab::ORDER {
+            app.spotlight.tab = tab;
+            app.spotlight.selected = 0;
+            let frame_ctx = ctx.clone();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+                app.show_spotlight(&frame_ctx);
+            });
+            output.textures_delta.clear();
+        }
+        app.spotlight.tag_filter = Some("план".to_owned());
+        let frame_ctx = ctx.clone();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            app.show_spotlight(&frame_ctx);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn panels_render_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.vault_tree_open = true;
+        app.scratchpad_open = true;
+        egui::__run_test_ui(|ui| {
+            app.top_bar(ui);
+            app.status_bar(ui);
+            let mut close = false;
+            app.scratchpad_panel(ui, &mut close);
+            assert!(!close);
+            app.vault_tree_panel(ui, &mut close);
+            assert!(!close);
+        });
+    }
+
+    #[test]
+    fn panel_layout_renders_canvas() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.scratchpad_open = true;
+        app.vault_tree_open = true;
+        egui::__run_test_ui(|ui| {
+            egui::Panel::top("t")
+                .resizable(false)
+                .show(ui, |ui| app.top_bar(ui));
+            egui::Panel::bottom("b")
+                .resizable(false)
+                .show(ui, |ui| app.status_bar(ui));
+
+            let mut scratch_open = true;
+            let mut close = false;
+            egui::Panel::right("r")
+                .resizable(true)
+                .default_size(380.0)
+                .show_collapsible(ui, &mut scratch_open, |ui| {
+                    app.scratchpad_panel(ui, &mut close)
+                });
+            let mut tree_open = true;
+            egui::Panel::left("l")
+                .resizable(true)
+                .default_size(300.0)
+                .show_collapsible(ui, &mut tree_open, |ui| {
+                    app.vault_tree_panel(ui, &mut close)
+                });
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                app.state.ui(ui);
+            });
+        });
+    }
+
+    #[test]
+    fn spotlight_prefixes_are_split() {
+        assert_eq!(split_spotlight_query("@card"), (Some('@'), "card"));
+        assert_eq!(split_spotlight_query("#тег"), (Some('#'), "тег"));
+        assert_eq!(split_spotlight_query(">save"), (Some('>'), "save"));
+        assert_eq!(split_spotlight_query("просто текст"), (None, "просто текст"));
+    }
+
+    #[test]
+    fn highlight_ranges_cover_cyrillic_matches() {
+        let needles = vec!["рендер".to_owned(), "wgpu".to_owned()];
+        let text = "Рендер холста на wgpu";
+        let ranges = highlight_ranges(text, &needles);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].0..ranges[0].1], "Рендер");
+        assert_eq!(&text[ranges[1].0..ranges[1].1], "wgpu");
+    }
+
+    #[test]
+    fn tabs_cycle_and_slugify_notes() {
+        assert_eq!(SpotlightTab::Commands.next(), SpotlightTab::All);
+        assert_eq!(slugify("  # План: MVP / старт  "), "План-MVP-старт");
+        assert_eq!(slugify(""), "Заметка");
+    }
 }

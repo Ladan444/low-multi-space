@@ -124,7 +124,10 @@ fn load_first(
         if let Some(font) = read_font(dir, file) {
             return Some(font);
         }
-        warnings.push(format!("шрифт {file} недоступен"));
     }
+    warnings.push(format!(
+        "основной UI-шрифт не найден ({}) — используется встроенный",
+        candidates.join(", ")
+    ));
     None
 }

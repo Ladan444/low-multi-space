@@ -1903,11 +1903,13 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "egui",
+ "egui_commonmark",
  "env_logger",
  "lms-canvas",
  "lms-types",
  "lms-vault",
  "log",
+ "tempfile",
  "tokio",
 ]
 

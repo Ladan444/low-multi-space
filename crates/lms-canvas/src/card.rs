@@ -158,6 +158,7 @@ pub fn show_card(
     );
 
     let mut outcome = CardOutcome::default();
+    let space_down = ui.input(|i| i.key_down(egui::Key::Space));
 
     // Header drag / selection.
     let header_resp = ui.interact(
@@ -175,10 +176,10 @@ pub fn show_card(
     if header_resp.clicked() {
         outcome.clicked = true;
     }
-    if header_resp.drag_started() {
+    if !space_down && header_resp.drag_started_by(egui::PointerButton::Primary) {
         outcome.drag_started = true;
     }
-    if header_resp.dragged() {
+    if !space_down && header_resp.dragged_by(egui::PointerButton::Primary) {
         outcome.drag_delta = header_resp.drag_delta();
     }
 
@@ -225,6 +226,25 @@ pub fn show_card(
         pos2(screen.left() + pad, header.bottom() + pad * 0.6),
         pos2(screen.right() - pad, screen.bottom() - pad),
     );
+
+    // At LOD 0/1 the body is painted, so a body click/drag selects or moves
+    // the card. At LOD 2 the body hosts real widgets and must not be stolen.
+    if lod != Lod::Two && body_rect.width() > 4.0 && body_rect.height() > 4.0 {
+        let body_resp = ui.interact(
+            Rect::from_min_max(pos2(screen.left(), header.bottom()), screen.max),
+            ui.scope_id().with(("lms-card-body-hit", node.id.as_str())),
+            Sense::click_and_drag(),
+        );
+        if body_resp.clicked() {
+            outcome.clicked = true;
+        }
+        if !space_down && body_resp.drag_started_by(egui::PointerButton::Primary) {
+            outcome.drag_started = true;
+        }
+        if !space_down && body_resp.dragged_by(egui::PointerButton::Primary) {
+            outcome.drag_delta = body_resp.drag_delta();
+        }
+    }
 
     if lod == Lod::One {
         if !is_group {
@@ -323,7 +343,7 @@ pub fn show_card(
         if resize_resp.hovered() || resize_resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
         }
-        if resize_resp.dragged() {
+        if !space_down && resize_resp.dragged_by(egui::PointerButton::Primary) {
             outcome.resize_delta = resize_resp.drag_delta();
         }
     }

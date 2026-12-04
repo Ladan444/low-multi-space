@@ -38,6 +38,8 @@ pub struct SearchHit {
     pub matched_terms: Vec<String>,
     pub tags: Vec<String>,
     pub backlinks: Vec<String>,
+    /// Full-ish note body used by the Spotlight live preview.
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,6 +274,7 @@ impl VaultIndex {
             title: doc.title.clone(),
             score,
             snippet: make_snippet(&doc.body, matched),
+            preview: truncate_chars(&doc.body, 8_000),
             matched_terms: matched.iter().cloned().collect(),
             tags: doc.tags.clone(),
             backlinks: self
@@ -288,6 +291,7 @@ impl VaultIndex {
             title: doc.title.clone(),
             score,
             snippet: make_snippet(&doc.body, matched),
+            preview: truncate_chars(&doc.body, 8_000),
             matched_terms: matched.iter().cloned().collect(),
             tags: doc.tags.clone(),
             backlinks: self

@@ -128,8 +128,8 @@ impl CanvasState {
         let node = CanvasNode::new_markdown(
             NodeId::new_random(),
             rel_path,
-            at.x,
-            at.y,
+            at.x - 210.0,
+            at.y - 170.0,
             420.0,
             340.0,
         );
@@ -178,6 +178,17 @@ impl CanvasState {
 
     pub fn scratchpad_id(&self) -> Option<NodeId> {
         self.doc.scratchpad().map(|node| node.id.clone())
+    }
+
+    /// Last canvas viewport (screen rect).
+    pub fn viewport(&self) -> Rect {
+        self.last_viewport
+    }
+
+    /// World position under the viewport center.
+    pub fn viewport_center_world(&self) -> WorldPos {
+        self.camera
+            .screen_to_world(self.last_viewport.center(), self.last_viewport)
     }
 
     pub fn scratchpad_text(&self) -> &str {

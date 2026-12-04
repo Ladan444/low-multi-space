@@ -8,7 +8,7 @@ mod camera;
 mod card;
 mod grid;
 mod lod;
-mod minimap;
+pub mod minimap;
 mod palette;
 mod state;
 
@@ -16,5 +16,6 @@ pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM};
 pub use card::{CardMode, CardOutcome, CardRuntime};
 pub use grid::{GridSpec, dot_budget, grid_for_zoom};
 pub use lod::{LOD_ONE_ZOOM, LOD_TWO_ZOOM, Lod};
+pub use minimap::{map_to_world, padded_world, world_to_map};
 pub use palette::Palette;
 pub use state::{CanvasState, CanvasStats};

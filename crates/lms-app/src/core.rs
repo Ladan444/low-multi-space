@@ -6,17 +6,23 @@
 //! completion calls `ctx.request_repaint()`. No file I/O ever runs inside
 //! `App::ui`.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::Context;
 use lms_types::CanvasFile;
-use lms_vault::{Vault, WriteSuppressionRegistry};
+use lms_vault::{Vault, VaultIndex, WriteSuppressionRegistry};
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinError;
+
+#[derive(Debug, Clone)]
+struct CachedIndex {
+    root: PathBuf,
+    index: Arc<VaultIndex>,
+}
 
 /// Vault-relative path payload.
 #[derive(Debug, Clone)]
@@ -26,7 +32,6 @@ pub struct NotePayload {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // Phase 2 Spotlight wires these variants.
 pub enum CoreRequest {
     LoadWorkspace {
         root: PathBuf,
@@ -65,7 +70,6 @@ pub enum CoreRequest {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Phase 2 Spotlight wires these variants.
 pub enum CoreEvent {
     WorkspaceLoaded {
         root: PathBuf,
@@ -118,6 +122,7 @@ impl CoreBridge {
     /// mode so the UI can report the problem instead of panicking.
     pub fn new(repaint: Context) -> Self {
         let registry = Arc::new(WriteSuppressionRegistry::new());
+        let index_cache: Arc<Mutex<Option<CachedIndex>>> = Arc::new(Mutex::new(None));
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -146,6 +151,7 @@ impl CoreBridge {
         let (event_tx, event_rx) = unbounded::<CoreEvent>();
         let handle = runtime.handle().clone();
         let thread_registry = Arc::clone(&registry);
+        let thread_cache = Arc::clone(&index_cache);
         let dispatcher = std::thread::Builder::new()
             .name("lms-core-dispatch".to_owned())
             .spawn(move || {
@@ -159,6 +165,7 @@ impl CoreBridge {
                         event_tx.clone(),
                         repaint.clone(),
                         Arc::clone(&thread_registry),
+                        Arc::clone(&thread_cache),
                     );
                 }
             });
@@ -225,10 +232,14 @@ fn spawn_request(
     events: Sender<CoreEvent>,
     repaint: Context,
     registry: Arc<WriteSuppressionRegistry>,
+    index_cache: Arc<Mutex<Option<CachedIndex>>>,
 ) {
     handle.spawn(async move {
         let context = request_label(&request);
-        let result = tokio::task::spawn_blocking(move || execute(request, &registry)).await;
+        let result = tokio::task::spawn_blocking(move || {
+            execute(request, &registry, &index_cache)
+        })
+        .await;
         let event = match result {
             Ok(event) => event,
             Err(error) => CoreEvent::Failed {
@@ -266,7 +277,11 @@ fn request_label(request: &CoreRequest) -> String {
 const STARTUP_NOTES: usize = 48;
 const SEARCH_LIMIT: usize = 200;
 
-fn execute(request: CoreRequest, registry: &WriteSuppressionRegistry) -> CoreEvent {
+fn execute(
+    request: CoreRequest,
+    registry: &WriteSuppressionRegistry,
+    index_cache: &Mutex<Option<CachedIndex>>,
+) -> CoreEvent {
     match request {
         CoreRequest::LoadWorkspace { root } => match load_workspace(&root, registry) {
             Ok(event) => event,
@@ -314,7 +329,7 @@ fn execute(request: CoreRequest, registry: &WriteSuppressionRegistry) -> CoreEve
             query,
             limit,
             ticket,
-        } => match search_index(&root, &query, limit, ticket) {
+        } => match search_index(&root, &query, limit, index_cache) {
             Ok((hits, query)) => CoreEvent::SearchResults {
                 ticket,
                 hits,
@@ -326,7 +341,7 @@ fn execute(request: CoreRequest, registry: &WriteSuppressionRegistry) -> CoreEve
             },
         },
         CoreRequest::RefreshIndex { root, ticket } => {
-            match refresh_index(&root, registry, ticket) {
+            match refresh_index(&root, index_cache, ticket) {
                 Ok((entries, warnings)) => CoreEvent::IndexRefreshed {
                     ticket,
                     entries,
@@ -355,6 +370,14 @@ fn load_workspace(
         Ok(canvas) => canvas,
         Err(error) => {
             warnings.push(format!("canvas: {error}"));
+            // Never let a malformed canvas be silently overwritten.
+            let path = vault.canvas_path();
+            if path.exists() {
+                let backup = path.with_extension("canvas.bak");
+                if let Err(copy_error) = std::fs::copy(&path, &backup) {
+                    warnings.push(format!("backup: {copy_error}"));
+                }
+            }
             None
         }
     };
@@ -441,31 +464,146 @@ fn write_scratchpad(
     Ok(receipt.bytes)
 }
 
+fn cached_index(
+    root: &Path,
+    index_cache: &Mutex<Option<CachedIndex>>,
+) -> Result<Arc<VaultIndex>, String> {
+    {
+        let guard = index_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if cached.root.as_path() == root {
+                return Ok(Arc::clone(&cached.index));
+            }
+        }
+    }
+    let index = Arc::new(
+        VaultIndex::load_or_build(root).map_err(|error| format!("index: {error}"))?,
+    );
+    store_index(index_cache, root, Arc::clone(&index));
+    Ok(index)
+}
+
+fn store_index(index_cache: &Mutex<Option<CachedIndex>>, root: &Path, index: Arc<VaultIndex>) {
+    let mut guard = index_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(CachedIndex {
+        root: root.to_path_buf(),
+        index,
+    });
+}
+
 fn search_index(
-    root: &PathBuf,
+    root: &Path,
     query: &str,
     limit: usize,
-    _ticket: u64,
+    index_cache: &Mutex<Option<CachedIndex>>,
 ) -> Result<(Vec<lms_vault::SearchHit>, String), String> {
-    let index = lms_vault::VaultIndex::load_or_build(root)
-        .map_err(|error| format!("index: {error}"))?;
+    let index = cached_index(root, index_cache)?;
     let hits = index.search(query, limit.min(SEARCH_LIMIT.max(1)));
     Ok((hits, query.to_owned()))
 }
 
 fn refresh_index(
-    root: &PathBuf,
-    _registry: &WriteSuppressionRegistry,
+    root: &Path,
+    index_cache: &Mutex<Option<CachedIndex>>,
     _ticket: u64,
 ) -> Result<(Vec<lms_vault::IndexEntry>, Vec<String>), String> {
     let (index, warnings) =
-        lms_vault::VaultIndex::build(root).map_err(|error| format!("index: {error}"))?;
-    let _ = index
-        .save(root)
-        .map_err(|error| format!("index save: {error}"))?;
+        VaultIndex::build(root).map_err(|error| format!("index: {error}"))?;
+    let index = Arc::new(index);
+    let _ = index.save(root);
+    store_index(index_cache, root, Arc::clone(&index));
     Ok((index.entries().to_vec(), warnings))
 }
 
 /// Clamp used by the UI when it needs a short save delay.
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
 pub const SCRATCH_DEBOUNCE: Duration = Duration::from_millis(1200);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lms_types::{CanvasNode, NodeId};
+    use std::time::{Duration, Instant};
+
+    fn wait_for(
+        bridge: &CoreBridge,
+        timeout: Duration,
+        mut predicate: impl FnMut(&CoreEvent) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            for event in bridge.drain() {
+                if predicate(&event) {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    #[test]
+    fn bridge_loads_workspace_and_persists_canvas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = Vault::open(dir.path()).expect("vault");
+        let registry = WriteSuppressionRegistry::new();
+        vault
+            .write_text_atomic("План_MVP.md", "# План MVP\n\n#проект", &registry)
+            .expect("write note");
+        vault
+            .write_text_atomic("sub/Дизайн.md", "# Дизайн\n\nТёмная тема", &registry)
+            .expect("write note");
+
+        let ctx = egui::Context::default();
+        let bridge = CoreBridge::new(ctx);
+        bridge.send(CoreRequest::LoadWorkspace {
+            root: dir.path().to_path_buf(),
+        });
+        let mut loaded = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && loaded.is_none() {
+            for event in bridge.drain() {
+                if let CoreEvent::WorkspaceLoaded { notes, canvas, .. } = event {
+                    loaded = Some((notes, canvas));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let (notes, canvas) = loaded.expect("workspace loaded");
+        assert_eq!(notes.len(), 2);
+        assert!(canvas.is_none());
+
+        let mut doc = CanvasFile::default();
+        doc.nodes.push(CanvasNode::new_text(
+            NodeId::new("n1").expect("id"),
+            0.0,
+            0.0,
+            320.0,
+            240.0,
+            "кириллица",
+        ));
+        bridge.send(CoreRequest::SaveCanvas {
+            root: dir.path().to_path_buf(),
+            doc,
+            revision: 7,
+        });
+        assert!(wait_for(&bridge, Duration::from_secs(5), |event| {
+            matches!(event, CoreEvent::CanvasSaved { revision: 7, .. })
+        }));
+        assert!(dir.path().join("workspace.canvas").exists());
+
+        bridge.send(CoreRequest::RefreshIndex {
+            root: dir.path().to_path_buf(),
+            ticket: 3,
+        });
+        assert!(wait_for(&bridge, Duration::from_secs(5), |event| {
+            matches!(event, CoreEvent::IndexRefreshed { ticket: 3, entries, .. } if entries.len() == 2)
+        }));
+        assert!(dir.path().join(".low-multi-space").join("index.json").exists());
+    }
+}
