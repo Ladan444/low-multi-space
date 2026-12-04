@@ -1,0 +1,20 @@
+//! Infinite spatial canvas: camera, adaptive grid, semantic zoom (LOD 0/1/2),
+//! frustum culling, selection/marquee, card drag & resize, minimap and
+//! scratchpad/markdown card widgets.
+//!
+//! The crate is UI-only: it never performs file I/O.
+
+mod camera;
+mod card;
+mod grid;
+mod lod;
+mod minimap;
+mod palette;
+mod state;
+
+pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM};
+pub use card::{CardMode, CardOutcome, CardRuntime};
+pub use grid::{GridSpec, dot_budget, grid_for_zoom};
+pub use lod::{LOD_ONE_ZOOM, LOD_TWO_ZOOM, Lod};
+pub use palette::Palette;
+pub use state::{CanvasState, CanvasStats};

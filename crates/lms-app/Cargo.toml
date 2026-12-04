@@ -1,0 +1,21 @@
+[package]
+name = "lms-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "low-multi-space"
+path = "src/main.rs"
+
+[dependencies]
+lms-types = { workspace = true }
+lms-vault = { workspace = true }
+lms-canvas = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+tokio = { workspace = true }
+crossbeam-channel = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }

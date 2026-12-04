@@ -1,0 +1,11 @@
+[package]
+name = "lms-workflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lms-types = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }

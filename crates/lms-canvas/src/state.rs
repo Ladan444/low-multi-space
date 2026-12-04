@@ -1,0 +1,812 @@
+//! The interactive infinite canvas.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
+
+use egui::{
+    Align2, Color32, CursorIcon, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Ui, Vec2, pos2, vec2,
+};
+use egui_commonmark::CommonMarkCache;
+use lms_types::{
+    CanvasFile, CanvasNode, LmsKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeId, NodeType, WorldPos,
+    WorldRect,
+};
+
+use crate::camera::Camera;
+use crate::card::{self, CardRuntime};
+use crate::grid;
+use crate::lod::Lod;
+use crate::minimap;
+use crate::palette::Palette;
+
+const HEADER_WORLD: f32 = 30.0;
+const AUTOSAVE_HINT: &str =
+    "ЛКМ — панорама · Shift+ЛКМ — рамка · Колесо — зум к курсору · 2×ЛКМ — карточка · Alt+S — блокнот";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CanvasStats {
+    pub total_nodes: usize,
+    pub visible_nodes: usize,
+    pub selected_nodes: usize,
+    pub lod: Lod,
+    pub zoom: f32,
+    pub fps: f32,
+}
+
+#[derive(Debug, Clone)]
+struct Highlight {
+    id: NodeId,
+    since: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BgDrag {
+    Pan,
+    Marquee {
+        start: WorldPos,
+        additive: bool,
+    },
+}
+
+/// Everything the canvas needs to render and edit the workspace.
+pub struct CanvasState {
+    pub doc: CanvasFile,
+    pub camera: Camera,
+    pub palette: Palette,
+    pub selection: BTreeSet<NodeId>,
+    pub runtime: HashMap<NodeId, CardRuntime>,
+    pub cache: CommonMarkCache,
+    pub show_grid: bool,
+    pub minimap_enabled: bool,
+    pub dirty: bool,
+    pub stats: CanvasStats,
+    last_viewport: Rect,
+    bg_drag: Option<BgDrag>,
+    marquee_current: Option<WorldPos>,
+    highlight: Option<Highlight>,
+    fps_smoothed: f32,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CanvasState {
+    pub fn new() -> Self {
+        Self {
+            doc: CanvasFile::new_empty(),
+            camera: Camera::default(),
+            palette: Palette::industrial_dark(),
+            selection: BTreeSet::new(),
+            runtime: HashMap::new(),
+            cache: CommonMarkCache::default(),
+            show_grid: true,
+            minimap_enabled: true,
+            dirty: false,
+            stats: CanvasStats::default(),
+            last_viewport: Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)),
+            bg_drag: None,
+            marquee_current: None,
+            highlight: None,
+            fps_smoothed: 0.0,
+        }
+    }
+
+    /// Replace the document (loaded from disk). Runtime state is rebuilt.
+    pub fn set_doc(&mut self, mut doc: CanvasFile) {
+        doc.sanitize();
+        self.runtime.clear();
+        for node in &doc.nodes {
+            self.runtime
+                .insert(node.id.clone(), CardRuntime::for_node(node));
+        }
+        self.stats.total_nodes = doc.nodes.len();
+        self.doc = doc;
+        self.selection.clear();
+        self.bg_drag = None;
+        self.marquee_current = None;
+        self.dirty = false;
+    }
+
+    pub fn add_card(&mut self, node: CanvasNode, select: bool) -> NodeId {
+        let id = node.id.clone();
+        self.runtime
+            .insert(id.clone(), CardRuntime::for_node(&node));
+        self.doc.nodes.push(node);
+        if select {
+            self.selection.clear();
+            self.selection.insert(id.clone());
+        }
+        self.dirty = true;
+        id
+    }
+
+    pub fn add_markdown_card(&mut self, rel_path: impl Into<String>, at: WorldPos) -> NodeId {
+        let node = CanvasNode::new_markdown(
+            NodeId::new_random(),
+            rel_path,
+            at.x,
+            at.y,
+            420.0,
+            340.0,
+        );
+        self.add_card(node, true)
+    }
+
+    pub fn add_text_card_at(&mut self, world: WorldPos) -> NodeId {
+        let node = CanvasNode::new_text(
+            NodeId::new_random(),
+            world.x - 160.0,
+            world.y - 110.0,
+            320.0,
+            220.0,
+            "",
+        );
+        self.add_card(node, true)
+    }
+
+    pub fn add_text_card_centered(&mut self) -> NodeId {
+        let center = self
+            .camera
+            .screen_to_world(self.last_viewport.center(), self.last_viewport);
+        self.add_text_card_at(center)
+    }
+
+    /// Return the scratchpad node, creating it next to existing content.
+    pub fn ensure_scratchpad(&mut self) -> NodeId {
+        if let Some(node) = self.doc.scratchpad() {
+            return node.id.clone();
+        }
+        let anchor = self
+            .doc
+            .bounds()
+            .map(|bounds| WorldPos::new(bounds.min.x - 380.0, bounds.min.y))
+            .unwrap_or_else(|| WorldPos::new(-420.0, -260.0));
+        let node = CanvasNode::new_scratchpad(
+            NodeId::new_random(),
+            anchor.x,
+            anchor.y,
+            340.0,
+            320.0,
+            "",
+        );
+        self.add_card(node, false)
+    }
+
+    pub fn scratchpad_id(&self) -> Option<NodeId> {
+        self.doc.scratchpad().map(|node| node.id.clone())
+    }
+
+    pub fn scratchpad_text(&self) -> &str {
+        self.doc
+            .scratchpad()
+            .and_then(|node| node.text.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub fn scratchpad_text_mut(&mut self) -> Option<&mut String> {
+        self.doc.scratchpad_mut().and_then(|node| node.text.as_mut())
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection = self.doc.nodes.iter().map(|node| node.id.clone()).collect();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    pub fn delete_selected(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let ids: Vec<NodeId> = self.selection.iter().cloned().collect();
+        for id in &ids {
+            self.doc.remove_node(id);
+            self.runtime.remove(id);
+        }
+        self.selection.clear();
+        self.dirty = true;
+        true
+    }
+
+    pub fn select_node(&mut self, id: &NodeId, fly: bool) {
+        if self.doc.node(id).is_none() {
+            return;
+        }
+        self.selection.clear();
+        self.selection.insert(id.clone());
+        if fly {
+            self.fly_to_node(id);
+        }
+    }
+
+    pub fn fly_to_node(&mut self, id: &NodeId) {
+        if let Some(node) = self.doc.node(id) {
+            let bounds = node.world_rect();
+            let zoom = self.camera.zoom().max(1.0);
+            self.camera.fly_to(bounds.center(), zoom);
+            self.highlight = Some(Highlight {
+                id: id.clone(),
+                since: Instant::now(),
+            });
+        }
+    }
+
+    pub fn highlight_node(&mut self, id: &NodeId) {
+        self.highlight = Some(Highlight {
+            id: id.clone(),
+            since: Instant::now(),
+        });
+    }
+
+    pub fn fit_camera(&mut self) {
+        match self.doc.bounds() {
+            Some(bounds) => self.camera.fit(bounds.expand(80.0), self.last_viewport),
+            None => self.camera.fly_to(WorldPos::ZERO, 1.0),
+        }
+    }
+
+    /// Apply freshly loaded markdown text to every node pointing at `rel_path`.
+    pub fn apply_note_text(&mut self, rel_path: &str, text: &str) {
+        for node in &self.doc.nodes {
+            if node.file.as_deref() != Some(rel_path) {
+                continue;
+            }
+            if let Some(runtime) = self.runtime.get_mut(&node.id) {
+                if !runtime.dirty {
+                    runtime.text = text.to_owned();
+                    runtime.loaded = true;
+                    runtime.error = None;
+                }
+            }
+        }
+    }
+
+    pub fn set_note_error(&mut self, rel_path: &str, message: impl Into<String>) {
+        let message = message.into();
+        for node in &self.doc.nodes {
+            if node.file.as_deref() == Some(rel_path) {
+                if let Some(runtime) = self.runtime.get_mut(&node.id) {
+                    runtime.loaded = false;
+                    runtime.error = Some(message.clone());
+                }
+            }
+        }
+    }
+
+    /// Markdown cards edited by the user, keyed by vault-relative path.
+    pub fn dirty_notes(&self) -> Vec<(String, String)> {
+        let mut map = BTreeMap::new();
+        for node in self.doc.markdown_nodes() {
+            if let (Some(file), Some(runtime)) = (node.file.as_ref(), self.runtime.get(&node.id)) {
+                if runtime.dirty {
+                    map.insert(file.clone(), runtime.text.clone());
+                }
+            }
+        }
+        map.into_iter().collect()
+    }
+
+    pub fn clear_notes_dirty(&mut self, rels: &[String]) {
+        for node in &self.doc.nodes {
+            if let Some(file) = node.file.as_ref() {
+                if rels.iter().any(|rel| rel == file) {
+                    if let Some(runtime) = self.runtime.get_mut(&node.id) {
+                        runtime.dirty = false;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn node_at_screen(&self, pos: Pos2, viewport: Rect) -> Option<NodeId> {
+        for node in self.doc.nodes.iter().rev() {
+            let rect = self.camera.world_to_screen_rect(node.world_rect(), viewport);
+            if node.node_type == NodeType::Group {
+                let header = Rect::from_min_size(
+                    rect.min,
+                    vec2(rect.width(), (HEADER_WORLD * self.camera.zoom()).clamp(18.0, 84.0)),
+                );
+                if header.contains(pos) {
+                    return Some(node.id.clone());
+                }
+            } else if rect.contains(pos) {
+                return Some(node.id.clone());
+            }
+        }
+        None
+    }
+
+    fn apply_card_selection(&mut self, id: &NodeId, shift: bool) {
+        if shift {
+            if !self.selection.remove(id) {
+                self.selection.insert(id.clone());
+            }
+        } else if !self.selection.contains(id) {
+            self.selection.clear();
+            self.selection.insert(id.clone());
+        }
+    }
+
+    fn apply_marquee(&mut self, rect: WorldRect, additive: bool) {
+        if !additive {
+            self.selection.clear();
+        }
+        for node in &self.doc.nodes {
+            if node.world_rect().intersects(&rect) {
+                self.selection.insert(node.id.clone());
+            }
+        }
+    }
+
+    /// Draw and run the canvas for one frame.
+    pub fn ui(&mut self, ui: &mut Ui) -> CanvasStats {
+        let available = ui.available_size();
+        if available.x < 16.0 || available.y < 16.0 {
+            return self.stats;
+        }
+        let (rect, _bg_response) = ui.allocate_exact_size(available, Sense::click_and_drag());
+        let ctx = ui.ctx().clone();
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0001, 0.25);
+        let instant_fps = 1.0 / dt;
+        self.fps_smoothed = if self.fps_smoothed <= 0.0 {
+            instant_fps
+        } else {
+            self.fps_smoothed * 0.9 + instant_fps * 0.1
+        };
+        self.last_viewport = rect;
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0, self.palette.canvas_bg);
+        grid::paint_canvas_edge(&painter, rect, &self.palette);
+
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let primary_pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+        let double_clicked = ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary));
+        let middle_down = ctx.input(|i| i.pointer.middle_down());
+        let space_down = ctx.input(|i| i.key_down(Key::Space));
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let ctrl = ctx.input(|i| i.modifiers.ctrl);
+        let pointer_delta = ctx.input(|i| i.pointer.delta());
+        let scroll = ctx.input(|i| i.smooth_scroll_delta);
+        let zoom_delta = ctx.input(|i| i.zoom_delta());
+
+        let over_canvas = pointer.is_some_and(|p| rect.contains(p));
+        let minimap_rect = minimap::rect_for(rect, self.minimap_enabled);
+        let over_minimap = pointer
+            .zip(minimap_rect)
+            .is_some_and(|(p, map)| map.contains(p));
+        let over_card = pointer
+            .is_some_and(|p| self.node_at_screen(p, rect).is_some());
+        let lod = Lod::from_zoom(self.camera.zoom());
+
+        // Zoom to cursor (wheel or pinch/ctrl-wheel).
+        if over_canvas && !over_minimap && (!over_card || ctrl || lod != Lod::Two) {
+            let anchor = pointer.unwrap_or_else(|| rect.center());
+            if (zoom_delta - 1.0).abs() > 0.001 {
+                self.camera.zoom_by(zoom_delta, anchor, rect);
+            } else if scroll.y.abs() > 0.01 {
+                let factor = (scroll.y * 0.0022).exp();
+                self.camera.zoom_by(factor, anchor, rect);
+            }
+        }
+
+        if self.camera.update(dt, rect) {
+            ctx.request_repaint();
+        }
+
+        // Panning: middle mouse or Space + LMB.
+        if over_canvas && !over_minimap && (middle_down || (space_down && primary_down)) {
+            self.camera.pan_screen(pointer_delta);
+            self.bg_drag = None;
+            self.marquee_current = None;
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        } else if over_canvas && space_down {
+            ctx.set_cursor_icon(CursorIcon::Grab);
+        }
+
+        // Background drag start (pan or marquee).
+        if primary_pressed
+            && over_canvas
+            && !over_minimap
+            && !over_card
+            && !space_down
+            && !middle_down
+        {
+            if let Some(p) = pointer {
+                if shift {
+                    self.bg_drag = Some(BgDrag::Marquee {
+                        start: self.camera.screen_to_world(p, rect),
+                        additive: true,
+                    });
+                    self.marquee_current = Some(self.camera.screen_to_world(p, rect));
+                } else {
+                    self.selection.clear();
+                    self.bg_drag = Some(BgDrag::Pan);
+                }
+            }
+        }
+
+        if let Some(drag) = self.bg_drag.take() {
+            let mut keep = primary_down;
+            match drag {
+                BgDrag::Pan => {
+                    if primary_down && !space_down && !middle_down {
+                        self.camera.pan_screen(pointer_delta);
+                    }
+                }
+                BgDrag::Marquee { start, additive } => {
+                    if let Some(p) = pointer {
+                        self.marquee_current = Some(self.camera.screen_to_world(p, rect));
+                    }
+                    if !primary_down {
+                        if let Some(end) = self.marquee_current {
+                            self.apply_marquee(WorldRect::from_points(start, end), additive);
+                        }
+                        self.marquee_current = None;
+                        keep = false;
+                    }
+                }
+            }
+            if keep {
+                self.bg_drag = Some(drag);
+            }
+        } else {
+            self.marquee_current = None;
+        }
+
+        // New card on double click over empty canvas.
+        if double_clicked
+            && over_canvas
+            && !over_card
+            && !over_minimap
+            && !space_down
+            && !middle_down
+        {
+            if let Some(p) = pointer {
+                let world = self.camera.screen_to_world(p, rect);
+                self.add_text_card_at(world);
+            }
+        }
+
+        // Keyboard shortcuts that belong to the canvas.
+        if !ctx.egui_wants_keyboard_input() {
+            if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Delete)
+                    || i.consume_key(Modifiers::NONE, Key::Backspace)
+            }) {
+                self.delete_selected();
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+                self.select_all();
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.selection.clear();
+            self.bg_drag = None;
+            self.marquee_current = None;
+        }
+
+        // Grid + culled cards.
+        if self.show_grid {
+            grid::paint(&painter, rect, &self.camera, &self.palette);
+        }
+
+        let visible_world = self.camera.visible_world(rect);
+        let mut order: Vec<usize> = self
+            .doc
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.world_rect().intersects(&visible_world))
+            .map(|(index, _)| index)
+            .collect();
+        // Groups are containers and must be painted first.
+        order.sort_by_key(|&index| u8::from(self.doc.nodes[index].node_type != NodeType::Group));
+
+        let zoom = self.camera.zoom().max(0.001);
+        let mut changed_doc = false;
+        let mut selection_action: Option<(NodeId, bool)> = None;
+        let mut moves: Vec<(NodeId, f32, f32)> = Vec::new();
+        let mut resizes: Vec<(NodeId, f32, f32)> = Vec::new();
+
+        for index in order.iter().copied() {
+            let id = self.doc.nodes[index].id.clone();
+            let selected = self.selection.contains(&id);
+            let highlighted = self
+                .highlight
+                .as_ref()
+                .is_some_and(|highlight| highlight.id == id);
+            if !self.runtime.contains_key(&id) {
+                let runtime = CardRuntime::for_node(&self.doc.nodes[index]);
+                self.runtime.insert(id.clone(), runtime);
+            }
+            let outcome = {
+                let node = &mut self.doc.nodes[index];
+                let Some(runtime) = self.runtime.get_mut(&id) else {
+                    continue;
+                };
+                card::show_card(
+                    ui,
+                    rect,
+                    &self.camera,
+                    node,
+                    runtime,
+                    &mut self.cache,
+                    &self.palette,
+                    lod,
+                    selected,
+                    highlighted,
+                )
+            };
+
+            if outcome.drag_delta != Vec2::ZERO {
+                let dx = outcome.drag_delta.x / zoom;
+                let dy = outcome.drag_delta.y / zoom;
+                if selected {
+                    for node_id in &self.selection {
+                        moves.push((node_id.clone(), dx, dy));
+                    }
+                } else {
+                    moves.push((id.clone(), dx, dy));
+                }
+                changed_doc = true;
+            }
+            if outcome.resize_delta != Vec2::ZERO {
+                resizes.push((
+                    id.clone(),
+                    outcome.resize_delta.x / zoom,
+                    outcome.resize_delta.y / zoom,
+                ));
+                changed_doc = true;
+            }
+            if outcome.changed_node_text {
+                changed_doc = true;
+            }
+            if outcome.clicked || outcome.drag_started {
+                selection_action = Some((id.clone(), shift));
+            }
+        }
+
+        for (id, dx, dy) in moves {
+            if let Some(node) = self.doc.node_mut(&id) {
+                node.x += f64::from(dx);
+                node.y += f64::from(dy);
+            }
+        }
+        for (id, dw, dh) in resizes {
+            if let Some(node) = self.doc.node_mut(&id) {
+                node.width = (node.width + f64::from(dw)).max(MIN_NODE_WIDTH);
+                node.height = (node.height + f64::from(dh)).max(MIN_NODE_HEIGHT);
+            }
+        }
+        if let Some((id, shift)) = selection_action {
+            self.apply_card_selection(&id, shift);
+        }
+        if changed_doc {
+            self.dirty = true;
+        }
+
+        // Marquee overlay.
+        if let Some(BgDrag::Marquee { start, .. }) = self.bg_drag {
+            if let Some(current) = self.marquee_current {
+                let selection_rect = self
+                    .camera
+                    .world_to_screen_rect(WorldRect::from_points(start, current), rect);
+                painter.rect_filled(selection_rect, 2, self.palette.marquee_fill);
+                painter.rect_stroke(
+                    selection_rect,
+                    2,
+                    Stroke::new(1.0, self.palette.marquee_stroke),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
+        // Minimap.
+        if let Some(map_rect) = minimap_rect {
+            let response = minimap::show(
+                &painter,
+                ui,
+                map_rect,
+                &self.doc,
+                &self.camera,
+                rect,
+                &self.palette,
+                &self.selection,
+            );
+            if response.clicked() || response.dragged() {
+                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let target = minimap::target_center(
+                        map_rect,
+                        &self.doc,
+                        &self.camera,
+                        rect,
+                        p,
+                    );
+                    if response.dragged() {
+                        self.camera.set_center_immediate(target);
+                    } else {
+                        self.camera.fly_to(target, self.camera.zoom());
+                    }
+                }
+            }
+        }
+
+        // Hints.
+        painter.text(
+            pos2(rect.left() + 14.0, rect.bottom() - 12.0),
+            Align2::LEFT_BOTTOM,
+            AUTOSAVE_HINT,
+            FontId::proportional(11.0),
+            self.palette.text_faint,
+        );
+
+        // Highlight expiry.
+        if let Some(highlight) = &self.highlight {
+            if highlight.since.elapsed().as_secs_f32() > 1.8 {
+                self.highlight = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        if self.camera.is_animating() {
+            ctx.request_repaint();
+        }
+
+        self.stats = CanvasStats {
+            total_nodes: self.doc.nodes.len(),
+            visible_nodes: order.len(),
+            selected_nodes: self.selection.len(),
+            lod,
+            zoom,
+            fps: self.fps_smoothed,
+        };
+        self.stats
+    }
+
+    /// Screen rectangle of a node (used by the Spotlight radar).
+    pub fn node_screen_rect(&self, id: &NodeId, viewport: Rect) -> Option<Rect> {
+        self.doc
+            .node(id)
+            .map(|node| self.camera.world_to_screen_rect(node.world_rect(), viewport))
+    }
+
+    pub fn markdown_kind_label(node: &CanvasNode) -> &'static str {
+        if node.lms_kind == Some(LmsKind::Scratchpad) {
+            "scratchpad"
+        } else if node.is_markdown() {
+            "markdown"
+        } else {
+            "canvas"
+        }
+    }
+
+    /// Used by the app to tint the status bar.
+    pub fn accent(&self) -> Color32 {
+        self.palette.accent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_state() -> CanvasState {
+        let mut state = CanvasState::new();
+        let mut doc = CanvasFile::new_empty();
+        doc.nodes.push(CanvasNode::new_scratchpad(
+            NodeId::new("scratch").expect("id"),
+            -420.0,
+            -240.0,
+            340.0,
+            300.0,
+            "# Мысли\nкириллица ✓",
+        ));
+        doc.nodes.push(CanvasNode::new_markdown(
+            NodeId::new("note").expect("id"),
+            "План_MVP.md",
+            0.0,
+            -240.0,
+            420.0,
+            340.0,
+        ));
+        doc.nodes.push(CanvasNode::new_link(
+            NodeId::new("link").expect("id"),
+            "https://jsoncanvas.org",
+            500.0,
+            0.0,
+            260.0,
+            120.0,
+        ));
+        doc.nodes.push(CanvasNode::new_group(
+            NodeId::new("group").expect("id"),
+            "MVP",
+            -480.0,
+            -320.0,
+            1300.0,
+            760.0,
+        ));
+        state.set_doc(doc);
+        state.apply_note_text("План_MVP.md", "# План MVP\n\n1. Canvas\n2. Spotlight");
+        state
+    }
+
+    #[test]
+    fn renders_every_lod_without_panicking() {
+        let mut state = sample_state();
+        for zoom in [0.2_f32, 0.6, 1.0, 2.2] {
+            state.camera.set_zoom_immediate(zoom);
+            let mut stats = CanvasStats::default();
+            egui::__run_test_ui(|ui| { stats = state.ui(ui); });
+            assert_eq!(stats.total_nodes, 4);
+            assert!(stats.visible_nodes >= 1, "zoom {zoom}");
+            assert!((stats.zoom - zoom).abs() < 1e-3);
+        }
+        assert!(!state.dirty, "plain rendering must not dirty the document");
+    }
+
+    #[test]
+    fn scratchpad_accessors_and_new_cards() {
+        let mut state = CanvasState::new();
+        let id = state.ensure_scratchpad();
+        assert_eq!(state.scratchpad_id(), Some(id.clone()));
+        state
+            .scratchpad_text_mut()
+            .expect("scratchpad text")
+            .push_str("привет");
+        assert_eq!(state.scratchpad_text(), "привет");
+
+        let new_id = state.add_text_card_at(WorldPos::new(100.0, 50.0));
+        assert!(state.doc.node(&new_id).is_some());
+        assert!(state.selection.contains(&new_id));
+        assert!(state.take_dirty());
+        assert!(!state.take_dirty());
+    }
+
+    #[test]
+    fn culling_reports_only_visible_nodes() {
+        let mut state = sample_state();
+        state.doc.nodes.push(CanvasNode::new_text(
+            NodeId::new("far-away").expect("id"),
+            1_000_000.0,
+            1_000_000.0,
+            320.0,
+            200.0,
+            "далеко",
+        ));
+        state.camera.set_zoom_immediate(1.0);
+        state.camera.set_center_immediate(WorldPos::ZERO);
+        let mut stats = CanvasStats::default();
+        egui::__run_test_ui(|ui| { stats = state.ui(ui); });
+        assert!(stats.visible_nodes < stats.total_nodes, "{stats:?}");
+    }
+
+    #[test]
+    fn dirty_note_tracking() {
+        let mut state = sample_state();
+        let id = NodeId::new("note").expect("id");
+        let runtime = state.runtime.get_mut(&id).expect("runtime");
+        runtime.text.push_str(" edited");
+        runtime.dirty = true;
+        let dirty = state.dirty_notes();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].0, "План_MVP.md");
+        state.clear_notes_dirty(&["План_MVP.md".to_owned()]);
+        assert!(state.dirty_notes().is_empty());
+    }
+}
