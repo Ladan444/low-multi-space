@@ -629,7 +629,7 @@ impl CanvasState {
         let lod = Lod::from_zoom(self.camera.zoom());
 
         if self.terminal_focus.is_some()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Escape))
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Escape))
         {
             self.terminal_focus = None;
             ctx.request_repaint();
@@ -1292,6 +1292,55 @@ mod tests {
         });
         output.textures_delta.clear();
         assert_eq!(bytes, b"\xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\r\x03");
+    }
+
+    #[test]
+    fn terminal_input_maps_space_tab_escape_and_ctrl_c() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text(" ".to_owned()));
+        for (key, modifiers) in [
+            (Key::Tab, Modifiers::NONE),
+            (Key::Escape, Modifiers::NONE),
+            (Key::C, Modifiers::CTRL),
+        ] {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+        }
+        let mut bytes = Vec::new();
+        let mut output = ctx.run_ui(raw, |_ui| {
+            bytes = collect_terminal_input(&ctx);
+        });
+        output.textures_delta.clear();
+        assert_eq!(bytes, b" \t\x1b\x03");
+    }
+
+    #[test]
+    fn ctrl_escape_releases_terminal_focus() {
+        let ctx = egui::Context::default();
+        let mut state = CanvasState::new();
+        let id = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        state.focus_terminal(&id);
+        assert!(state.terminal_focused());
+
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        });
+        let mut output = ctx.run_ui(raw, |ui| {
+            let _ = state.ui(ui);
+        });
+        output.textures_delta.clear();
+        assert!(!state.terminal_focused());
     }
 
     #[test]

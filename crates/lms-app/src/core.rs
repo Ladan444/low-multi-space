@@ -959,6 +959,59 @@ mod tests {
     }
 
     #[test]
+    fn agents_toml_overrides_and_extends_presets() {
+        let config = r#"
+default_shell = "pwsh"
+default_agent = "Aider"
+custom = "my-agent --danger"
+
+[[agents]]
+name = "Claude Code"
+command = "claude --dangerously-skip-permissions"
+
+[[agents]]
+name = "Local"
+command = "local-agent"
+"#;
+        let mut warnings = Vec::new();
+        let (presets, default_agent) = agent_presets_from_toml(Some(config), &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(default_agent.as_deref(), Some("Aider"));
+        assert_eq!(
+            presets
+                .iter()
+                .find(|preset| preset.name == "Default Shell")
+                .map(|preset| preset.command.as_str()),
+            Some("pwsh")
+        );
+        assert_eq!(
+            presets
+                .iter()
+                .find(|preset| preset.name == "Claude Code")
+                .map(|preset| preset.command.as_str()),
+            Some("claude --dangerously-skip-permissions")
+        );
+        assert_eq!(
+            presets
+                .iter()
+                .find(|preset| preset.name == "Custom Command")
+                .map(|preset| preset.command.as_str()),
+            Some("my-agent --danger")
+        );
+        assert!(presets.iter().any(|preset| preset.name == "Local"));
+    }
+
+    #[test]
+    fn invalid_agents_toml_falls_back_to_defaults_with_warning() {
+        let mut warnings = Vec::new();
+        let (presets, default_agent) =
+            agent_presets_from_toml(Some("[[agents]\nname = "), &mut warnings);
+        assert_eq!(presets.len(), 5);
+        assert!(default_agent.is_none());
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
     fn bridge_runs_terminal_and_headless_runner() {
         let ctx = egui::Context::default();
         let bridge = CoreBridge::new(ctx);
