@@ -154,6 +154,21 @@ impl CardRuntime {
     }
 }
 
+/// One-shot action requested from a card's right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardMenuCommand {
+    Rename,
+    Duplicate,
+    Delete,
+    TerminalRestart,
+    TerminalClose,
+    TerminalCopy,
+    TerminalPaste,
+    TerminalClear,
+    SendToTerminal,
+    SendToAgent,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CardOutcome {
     pub clicked: bool,
@@ -171,6 +186,7 @@ pub struct CardOutcome {
     pub runner_command_changed: bool,
     pub terminal_preset: Option<String>,
     pub send_to_agent: bool,
+    pub menu: Option<CardMenuCommand>,
 }
 
 /// Render a single card and report interactions.
@@ -314,6 +330,7 @@ pub fn show_card(
     if !space_down && header_resp.dragged_by(egui::PointerButton::Primary) {
         outcome.drag_delta = header_resp.drag_delta();
     }
+    header_resp.context_menu(|ui| card_menu_items(ui, node, &mut outcome.menu));
 
     // "Send to Terminal / Agent" for note-like cards.
     let mut right_offset = 6.0f32;
@@ -487,6 +504,7 @@ pub fn show_card(
         if !space_down && body_resp.dragged_by(egui::PointerButton::Primary) {
             outcome.drag_delta = body_resp.drag_delta();
         }
+        body_resp.context_menu(|ui| card_menu_items(ui, node, &mut outcome.menu));
     }
 
     if lod == Lod::One {
@@ -535,6 +553,16 @@ pub fn show_card(
                                 .label("Загрузка заметки…")
                                 .on_hover_text("Чтение файла выполняется в Tokio worker");
                         } else {
+                            let preview_resp = child.interact(
+                                body_rect,
+                                child.scope_id().with("lms-md-menu"),
+                                Sense::click(),
+                            );
+                            if preview_resp.clicked() {
+                                outcome.clicked = true;
+                            }
+                            preview_resp
+                                .context_menu(|ui| card_menu_items(ui, node, &mut outcome.menu));
                             match runtime.mode {
                                 CardMode::Preview => {
                                     child.style_mut().url_in_tooltip = true;
@@ -612,6 +640,91 @@ pub fn show_card(
     outcome
 }
 
+/// Right-click menu shared by the card header, the LOD 0/1 body and the
+/// markdown preview. Every entry only records a [`CardMenuCommand`]; the
+/// canvas applies it after the card loop, once the document borrow is free.
+fn card_menu_items(ui: &mut Ui, node: &CanvasNode, command: &mut Option<CardMenuCommand>) {
+    if ui
+        .button("Переименовать…")
+        .on_hover_text("Задать явный заголовок карточки (файл не переименовывается)")
+        .clicked()
+    {
+        *command = Some(CardMenuCommand::Rename);
+        ui.close();
+    }
+    if ui
+        .button("Дублировать")
+        .on_hover_text("Копия со смещением; файл/команда сохраняются")
+        .clicked()
+    {
+        *command = Some(CardMenuCommand::Duplicate);
+        ui.close();
+    }
+
+    if node.is_markdown() || node.is_scratchpad() {
+        ui.separator();
+        if ui
+            .button("Отправить в терминал")
+            .on_hover_text("Ввести текст в активный терминал")
+            .clicked()
+        {
+            *command = Some(CardMenuCommand::SendToTerminal);
+            ui.close();
+        }
+        if ui
+            .button("Отправить агенту")
+            .on_hover_text("Терминал с агентом, если активного нет")
+            .clicked()
+        {
+            *command = Some(CardMenuCommand::SendToAgent);
+            ui.close();
+        }
+    }
+
+    ui.separator();
+    if ui.button("Удалить").clicked() {
+        *command = Some(CardMenuCommand::Delete);
+        ui.close();
+    }
+}
+
+/// Right-click menu inside a terminal body; it never shows the canvas menu.
+fn terminal_menu_items(ui: &mut Ui, command: &mut Option<CardMenuCommand>) {
+    if ui
+        .button("Копировать")
+        .on_hover_text("Скопировать видимый текст терминала")
+        .clicked()
+    {
+        *command = Some(CardMenuCommand::TerminalCopy);
+        ui.close();
+    }
+    if ui
+        .button("Вставить")
+        .on_hover_text("Отправить содержимое буфера обмена в PTY")
+        .clicked()
+    {
+        *command = Some(CardMenuCommand::TerminalPaste);
+        ui.close();
+    }
+    if ui
+        .button("Очистить")
+        .on_hover_text("Очистить экран терминала (ESC[2J)")
+        .clicked()
+    {
+        *command = Some(CardMenuCommand::TerminalClear);
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Перезапустить").clicked() {
+        *command = Some(CardMenuCommand::TerminalRestart);
+        ui.close();
+    }
+    if ui.button("Закрыть терминал").clicked() {
+        *command = Some(CardMenuCommand::TerminalClose);
+        ui.close();
+    }
+}
+
 fn apply_zoom(ui: &mut Ui, zoom: f32) {
     let zoom = zoom.clamp(0.05, 3.0);
     let style = ui.style_mut();
@@ -687,6 +800,7 @@ fn show_terminal(
     if response.clicked() {
         outcome.terminal_clicked = true;
     }
+    response.context_menu(|ui| terminal_menu_items(ui, &mut outcome.menu));
 
     let Some(snapshot) = runtime.terminal.snapshot.as_ref() else {
         let message = runtime

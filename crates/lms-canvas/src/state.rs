@@ -1,11 +1,11 @@
 //! The interactive infinite canvas.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Color32, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
-    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use egui_commonmark::CommonMarkCache;
 use lms_pty::{AgentPreset, TerminalSnapshot};
@@ -15,7 +15,7 @@ use lms_types::{
 };
 
 use crate::camera::Camera;
-use crate::card::{self, CardRuntime};
+use crate::card::{self, CardMenuCommand, CardRuntime};
 use crate::grid;
 use crate::lod::Lod;
 use crate::minimap;
@@ -57,6 +57,11 @@ pub enum CanvasRequest {
         id: NodeId,
     },
     SendToAgent {
+        source: NodeId,
+        text: String,
+    },
+    /// Feed a note/scratchpad body into the active (or a fresh) terminal.
+    SendToTerminal {
         source: NodeId,
         text: String,
     },
@@ -109,6 +114,16 @@ pub struct CanvasState {
     fps_smoothed: f32,
     terminal_focus: Option<NodeId>,
     requests: Vec<CanvasRequest>,
+    rename: Option<RenameDialog>,
+    pending_paste: Option<(NodeId, Instant)>,
+}
+
+/// Inline title editor opened from the card context menu.
+#[derive(Debug, Clone)]
+struct RenameDialog {
+    id: NodeId,
+    buffer: String,
+    focus: bool,
 }
 
 impl Default for CanvasState {
@@ -138,6 +153,8 @@ impl CanvasState {
             fps_smoothed: 0.0,
             terminal_focus: None,
             requests: Vec::new(),
+            rename: None,
+            pending_paste: None,
         }
     }
 
@@ -157,6 +174,8 @@ impl CanvasState {
         self.terminal_focus = None;
         self.requests.clear();
         self.dirty = false;
+        self.rename = None;
+        self.pending_paste = None;
     }
 
     pub fn add_card(&mut self, node: CanvasNode, select: bool) -> NodeId {
@@ -466,6 +485,135 @@ impl CanvasState {
         true
     }
 
+    /// Delete a single node through the same path as the Delete shortcut.
+    pub fn delete_node(&mut self, id: &NodeId) -> bool {
+        if self.doc.node(id).is_none() {
+            return false;
+        }
+        self.selection.clear();
+        self.selection.insert(id.clone());
+        self.delete_selected()
+    }
+
+    /// Explicit card title (stored in the JSON Canvas `label` field).
+    /// An empty value clears the override and restores the derived title.
+    pub fn set_node_label(&mut self, id: &NodeId, label: &str) {
+        let Some(node) = self.doc.node_mut(id) else {
+            return;
+        };
+        let label = label.trim();
+        node.label = if label.is_empty() {
+            None
+        } else {
+            Some(label.to_owned())
+        };
+        self.dirty = true;
+    }
+
+    /// Copy a node next to the original. The copy keeps the same payload
+    /// (file path / terminal command) but gets a fresh id and runtime, so a
+    /// duplicated terminal or runner starts its own process.
+    pub fn duplicate_node(&mut self, id: &NodeId) -> Option<NodeId> {
+        let index = self.doc.nodes.iter().position(|node| node.id == *id)?;
+        let mut node = self.doc.nodes[index].clone();
+        node.id = NodeId::new_random();
+        node.x += 36.0;
+        node.y += 36.0;
+        let new_id = node.id.clone();
+        let runtime = CardRuntime::for_node(&node);
+        self.doc.nodes.insert(index + 1, node);
+        self.runtime.insert(new_id.clone(), runtime);
+        self.selection.clear();
+        self.selection.insert(new_id.clone());
+        self.dirty = true;
+        Some(new_id)
+    }
+
+    /// Stop the PTY process and drop the card (context menu action).
+    pub fn close_terminal(&mut self, id: &NodeId) -> bool {
+        if !self.doc.node(id).is_some_and(|node| node.is_terminal()) {
+            return false;
+        }
+        self.close_terminal_node(id);
+        self.dirty = true;
+        true
+    }
+
+    fn close_terminal_node(&mut self, id: &NodeId) {
+        self.requests
+            .push(CanvasRequest::TerminalClose { id: id.clone() });
+        if self.terminal_focus.as_ref() == Some(id) {
+            self.terminal_focus = None;
+        }
+        self.doc.remove_node(id);
+        self.runtime.remove(id);
+        self.selection.remove(id);
+    }
+
+    /// Kill the running PTY and spawn a fresh one with the same command.
+    pub fn restart_terminal(&mut self, id: &NodeId) -> bool {
+        let Some(node) = self.doc.node(id) else {
+            return false;
+        };
+        if !node.is_terminal() {
+            return false;
+        }
+        let command = node.lms_command().unwrap_or("").to_owned();
+        let Some(runtime) = self.runtime.get_mut(id) else {
+            return false;
+        };
+        let cols = runtime.terminal.requested_cols;
+        let rows = runtime.terminal.requested_rows;
+        runtime.terminal.reset();
+        runtime.terminal.requested_cols = cols;
+        runtime.terminal.requested_rows = rows;
+        runtime.terminal.spawn_requested = true;
+        self.requests.push(CanvasRequest::TerminalSpawn {
+            id: id.clone(),
+            command,
+            cols,
+            rows,
+        });
+        self.terminal_focus = Some(id.clone());
+        self.selection.clear();
+        self.selection.insert(id.clone());
+        true
+    }
+
+    /// Visible terminal text, used by the Copy menu action.
+    pub fn terminal_text(&self, id: &NodeId) -> Option<String> {
+        self.runtime
+            .get(id)
+            .and_then(|runtime| runtime.terminal.snapshot.as_ref())
+            .map(TerminalSnapshot::clipboard_text)
+    }
+
+    /// Body text of a note/scratchpad card, used by Send to Terminal/Agent.
+    pub fn node_text(&self, id: &NodeId) -> Option<String> {
+        let node = self.doc.node(id)?;
+        let text = if node.is_markdown() {
+            self.runtime
+                .get(id)
+                .map(|runtime| runtime.text.clone())
+                .unwrap_or_default()
+        } else {
+            node.text.clone().unwrap_or_default()
+        };
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    /// Queue clipboard text for the terminal (Ctrl+V path, used by the menu).
+    pub fn request_terminal_paste(&mut self, id: &NodeId, ctx: &egui::Context) -> bool {
+        if !self.doc.node(id).is_some_and(|node| node.is_terminal()) {
+            return false;
+        }
+        self.terminal_focus = Some(id.clone());
+        self.pending_paste = Some((id.clone(), Instant::now()));
+        ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+        ctx.request_repaint();
+        true
+    }
+
     pub fn select_node(&mut self, id: &NodeId, fly: bool) {
         if self.doc.node(id).is_none() {
             return;
@@ -579,6 +727,158 @@ impl CanvasState {
         None
     }
 
+    /// Apply a right-click command collected from a card.
+    fn apply_card_menu(&mut self, id: &NodeId, command: CardMenuCommand, ctx: &egui::Context) {
+        match command {
+            CardMenuCommand::Rename => {
+                let Some(node) = self.doc.node(id) else {
+                    return;
+                };
+                let buffer = node
+                    .label
+                    .clone()
+                    .filter(|label| !label.trim().is_empty())
+                    .unwrap_or_else(|| node.title());
+                self.rename = Some(RenameDialog {
+                    id: id.clone(),
+                    buffer,
+                    focus: true,
+                });
+            }
+            CardMenuCommand::Duplicate => {
+                self.duplicate_node(id);
+            }
+            CardMenuCommand::Delete => {
+                self.delete_node(id);
+            }
+            CardMenuCommand::TerminalRestart => {
+                self.restart_terminal(id);
+            }
+            CardMenuCommand::TerminalClose => {
+                self.close_terminal(id);
+            }
+            CardMenuCommand::TerminalCopy => {
+                if let Some(text) = self.terminal_text(id) {
+                    if !text.is_empty() {
+                        ctx.copy_text(text);
+                    }
+                }
+            }
+            CardMenuCommand::TerminalPaste => {
+                self.request_terminal_paste(id, ctx);
+            }
+            CardMenuCommand::TerminalClear => {
+                if self.doc.node(id).is_some_and(|node| node.is_terminal()) {
+                    self.terminal_focus = Some(id.clone());
+                    self.requests.push(CanvasRequest::TerminalInput {
+                        id: id.clone(),
+                        bytes: b"\x1b[H\x1b[2J\x1b[3J".to_vec(),
+                    });
+                }
+            }
+            CardMenuCommand::SendToTerminal => {
+                if let Some(text) = self.node_text(id) {
+                    self.requests.push(CanvasRequest::SendToTerminal {
+                        source: id.clone(),
+                        text,
+                    });
+                }
+            }
+            CardMenuCommand::SendToAgent => {
+                if let Some(text) = self.node_text(id) {
+                    self.requests.push(CanvasRequest::SendToAgent {
+                        source: id.clone(),
+                        text,
+                    });
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Deliver a clipboard paste requested by the terminal menu.
+    ///
+    /// `ViewportCommand::RequestPaste` makes the integration emit
+    /// `Event::Paste` on a later frame. The event is removed from the input
+    /// queue so the focused-terminal path cannot deliver it twice.
+    fn take_clipboard_paste(&mut self, ctx: &egui::Context) {
+        let Some((id, requested)) = self.pending_paste.clone() else {
+            return;
+        };
+        let pasted = ctx.input_mut(|input| {
+            let index = input
+                .events
+                .iter()
+                .position(|event| matches!(event, Event::Paste(_)))?;
+            match input.events.remove(index) {
+                Event::Paste(text) => Some(text),
+                _ => None,
+            }
+        });
+        if let Some(text) = pasted {
+            self.pending_paste = None;
+            let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+            self.requests.push(CanvasRequest::TerminalInput {
+                id,
+                bytes: normalized.into_bytes(),
+            });
+        } else if requested.elapsed() > Duration::from_secs(2) {
+            self.pending_paste = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Title editor opened from the card context menu.
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.rename.as_mut() else {
+            return;
+        };
+        let mut commit = false;
+        let mut cancel = false;
+        egui::Window::new("Заголовок карточки")
+            .id(egui::Id::unique("lms-rename-dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut dialog.buffer)
+                        .desired_width(280.0)
+                        .hint_text("Заголовок"),
+                );
+                if dialog.focus {
+                    response.request_focus();
+                    dialog.focus = false;
+                }
+                if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    commit = true;
+                }
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    cancel = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Сохранить").clicked() {
+                        commit = true;
+                    }
+                    if ui.button("Очистить").clicked() {
+                        dialog.buffer.clear();
+                        commit = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if commit {
+            if let Some(dialog) = self.rename.take() {
+                self.set_node_label(&dialog.id, &dialog.buffer);
+            }
+        } else if cancel {
+            self.rename = None;
+        }
+    }
+
     fn apply_card_selection(&mut self, id: &NodeId, shift: bool) {
         if self.terminal_focus.as_ref() != Some(id) {
             self.terminal_focus = None;
@@ -610,8 +910,9 @@ impl CanvasState {
         if available.x < 16.0 || available.y < 16.0 {
             return self.stats;
         }
-        let (rect, _bg_response) = ui.allocate_exact_size(available, Sense::click_and_drag());
+        let (rect, bg_response) = ui.allocate_exact_size(available, Sense::click_and_drag());
         let ctx = ui.ctx().clone();
+        self.take_clipboard_paste(&ctx);
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0001, 0.25);
         let instant_fps = 1.0 / dt;
         self.fps_smoothed = if self.fps_smoothed <= 0.0 {
@@ -756,6 +1057,57 @@ impl CanvasState {
             }
         }
 
+        // Background context menu (empty canvas only; cards and the minimap
+        // register their own menus above this response).
+        bg_response.context_menu(|ui| {
+            let world = ui
+                .input(|i| i.pointer.interact_pos())
+                .map(|position| self.camera.screen_to_world(position, rect))
+                .unwrap_or_else(|| self.viewport_center_world());
+            if ui.button("Новая карточка").clicked() {
+                self.add_text_card_at(world);
+                ui.close();
+            }
+            if ui.button("Терминал").clicked() {
+                self.add_terminal_card(world);
+                ui.close();
+            }
+            if ui.button("Runner").clicked() {
+                self.add_runner_card(world);
+                ui.close();
+            }
+            if ui
+                .button("Блокнот")
+                .on_hover_text("Быстрый блокнот отдельной карточкой")
+                .clicked()
+            {
+                self.add_scratchpad_card_at(world);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button("Вписать всё")
+                .on_hover_text("Показать все карточки (2)")
+                .clicked()
+            {
+                self.fit_camera();
+                ui.close();
+            }
+            if ui
+                .button("Сброс зума (100%)")
+                .on_hover_text("Масштаб 1:1")
+                .clicked()
+            {
+                self.camera.set_zoom_immediate(1.0);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Выбрать всё").clicked() {
+                self.select_all();
+                ui.close();
+            }
+        });
+
         // Keyboard shortcuts that belong to the canvas.
         if self.terminal_focus.is_none() && !ctx.egui_wants_keyboard_input() {
             if ctx.input_mut(|i| {
@@ -801,6 +1153,8 @@ impl CanvasState {
         let mut moves: Vec<(NodeId, f32, f32)> = Vec::new();
         let mut resizes: Vec<(NodeId, f32, f32)> = Vec::new();
         let mut runner_command_update: Option<(NodeId, String)> = None;
+        let mut restart_request: Option<NodeId> = None;
+        let mut card_menu: Option<(NodeId, CardMenuCommand)> = None;
         let terminal_focused = self.terminal_focus.clone();
         let mut cards_ms = 0.0f32;
         let mut terminal_ms = 0.0f32;
@@ -878,18 +1232,7 @@ impl CanvasState {
                     selection_action = Some((id.clone(), shift));
                 }
                 if outcome.terminal_restart {
-                    let cols = runtime.terminal.requested_cols;
-                    let rows = runtime.terminal.requested_rows;
-                    runtime.terminal.reset();
-                    runtime.terminal.requested_cols = cols;
-                    runtime.terminal.requested_rows = rows;
-                    runtime.terminal.spawn_requested = true;
-                    self.requests.push(CanvasRequest::TerminalSpawn {
-                        id: id.clone(),
-                        command: command.clone(),
-                        cols,
-                        rows,
-                    });
+                    restart_request = Some(id.clone());
                 }
                 if let Some(preset) = outcome.terminal_preset {
                     let cols = runtime.terminal.requested_cols;
@@ -986,6 +1329,9 @@ impl CanvasState {
             if outcome.clicked || outcome.drag_started {
                 selection_action = Some((id.clone(), shift));
             }
+            if let Some(menu) = outcome.menu {
+                card_menu = Some((id.clone(), menu));
+            }
 
             let card_ms = card_start.elapsed().as_secs_f32() * 1000.0;
             cards_ms += card_ms;
@@ -1010,6 +1356,12 @@ impl CanvasState {
         }
         if let Some((id, shift)) = selection_action {
             self.apply_card_selection(&id, shift);
+        }
+        if let Some(id) = restart_request {
+            self.restart_terminal(&id);
+        }
+        if let Some((id, command)) = card_menu {
+            self.apply_card_menu(&id, command, &ctx);
         }
         if let Some((id, command)) = runner_command_update {
             if let Some(node) = self.doc.node_mut(&id) {
@@ -1099,6 +1451,8 @@ impl CanvasState {
         if self.camera.is_animating() {
             ctx.request_repaint();
         }
+
+        self.rename_dialog(&ctx);
 
         self.stats = CanvasStats {
             total_nodes: self.doc.nodes.len(),
@@ -1403,6 +1757,95 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(!state.terminal_focused());
+    }
+
+    #[test]
+    fn rename_sets_explicit_label_and_clears_it() {
+        let mut state = sample_state();
+        let id = NodeId::new("note").expect("id");
+        state.set_node_label(&id, "  Мой заголовок  ");
+        assert_eq!(state.doc.node(&id).expect("node").title(), "Мой заголовок");
+        assert!(state.take_dirty());
+        state.set_node_label(&id, "   ");
+        assert_ne!(state.doc.node(&id).expect("node").title(), "Мой заголовок");
+    }
+
+    #[test]
+    fn duplicate_node_gets_new_id_and_fresh_runtime() {
+        let mut state = CanvasState::new();
+        let id = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        let original = state.doc.node(&id).cloned().expect("node");
+        let copy = state.duplicate_node(&id).expect("duplicate");
+        assert_ne!(copy, id);
+        assert_eq!(state.doc.nodes.len(), 2);
+        assert!(state.selection.contains(&copy));
+        let copied = state.doc.node(&copy).expect("copy");
+        assert_eq!(copied.x, original.x + 36.0);
+        assert_eq!(copied.y, original.y + 36.0);
+        assert_eq!(copied.lms_command(), original.lms_command());
+        let runtime = state.runtime.get(&copy).expect("runtime");
+        assert!(runtime.terminal.snapshot.is_none());
+        assert!(!runtime.terminal.spawn_requested);
+        assert!(state.take_dirty());
+        assert!(
+            state
+                .duplicate_node(&NodeId::new("missing").expect("id"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn terminal_menu_actions_close_restart_and_copy() {
+        let mut state = CanvasState::new();
+        let id = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        state.set_terminal_snapshot(&id, TerminalSnapshot::empty(8, 2));
+        assert_eq!(state.terminal_text(&id).as_deref(), Some(""));
+        assert!(state.restart_terminal(&id));
+        assert_eq!(state.terminal_focus_id(), Some(id.clone()));
+        assert!(matches!(
+            state.take_requests().as_slice(),
+            [CanvasRequest::TerminalSpawn { .. }]
+        ));
+        assert!(state.close_terminal(&id));
+        assert!(matches!(
+            state.take_requests().as_slice(),
+            [CanvasRequest::TerminalClose { .. }]
+        ));
+        assert!(state.doc.node(&id).is_none());
+        assert!(!state.close_terminal(&id));
+    }
+
+    #[test]
+    fn card_menu_send_commands_use_note_text() {
+        let mut state = CanvasState::new();
+        let id = state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        state.doc.node_mut(&id).expect("node").text = Some("привет".to_owned());
+        egui::__run_test_ui(|ui| {
+            state.apply_card_menu(&id, CardMenuCommand::SendToTerminal, ui.ctx());
+        });
+        match state.take_requests().as_slice() {
+            [CanvasRequest::SendToTerminal { source, text }] => {
+                assert_eq!(source, &id);
+                assert_eq!(text, "привет");
+            }
+            other => panic!("unexpected requests: {other:?}"),
+        }
+
+        state.doc.node_mut(&id).expect("node").text = Some("   ".to_owned());
+        egui::__run_test_ui(|ui| {
+            state.apply_card_menu(&id, CardMenuCommand::SendToTerminal, ui.ctx());
+        });
+        assert!(state.take_requests().is_empty());
+    }
+
+    #[test]
+    fn scratchpad_card_menu_action_creates_standalone_card() {
+        let mut state = CanvasState::new();
+        let id = state.add_scratchpad_card_at(WorldPos::new(10.0, 20.0));
+        let node = state.doc.node(&id).expect("scratchpad");
+        assert!(node.is_scratchpad());
+        assert_eq!(state.doc.scratchpad().map(|node| &node.id), Some(&id));
+        assert!(state.ensure_scratchpad() == id);
     }
 
     #[test]

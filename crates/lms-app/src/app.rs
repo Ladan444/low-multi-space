@@ -1198,26 +1198,45 @@ impl LmsApp {
                 CanvasRequest::SendToAgent { source, text } => {
                     self.send_to_agent(&source, &text);
                 }
+                CanvasRequest::SendToTerminal { source, text } => {
+                    self.send_to_terminal(&source, &text);
+                }
             }
         }
     }
 
-    fn send_to_agent(&mut self, source: &NodeId, text: &str) {
-        let mut payload: String = text.chars().take(65_536).collect();
-        payload = payload.replace("\r\n", "\r").replace('\n', "\r");
-        if !payload.ends_with('\r') {
-            payload.push('\r');
-        }
-        let bytes = payload.into_bytes();
-
-        if let Some(terminal) = self.state.terminal_focus_id() {
-            self.core.send(CoreRequest::TerminalInput {
-                id: terminal,
-                bytes,
-            });
+    fn send_to_terminal(&mut self, source: &NodeId, text: &str) {
+        if self.write_terminal_text(text) {
             self.status = format!("Send to Terminal · {source}");
             return;
         }
+        let center = self.state.viewport_center_world();
+        let terminal = self.state.add_terminal_card(center);
+        self.state.focus_terminal(&terminal);
+        self.state.select_node(&terminal, true);
+        self.pending_terminal_input
+            .push((terminal, terminal_payload(text)));
+        self.status = format!("Terminal spawned · {source}");
+    }
+
+    /// Write text into the currently focused terminal, if any.
+    fn write_terminal_text(&mut self, text: &str) -> bool {
+        let Some(terminal) = self.state.terminal_focus_id() else {
+            return false;
+        };
+        self.core.send(CoreRequest::TerminalInput {
+            id: terminal,
+            bytes: terminal_payload(text),
+        });
+        true
+    }
+
+    fn send_to_agent(&mut self, source: &NodeId, text: &str) {
+        if self.write_terminal_text(text) {
+            self.status = format!("Send to Terminal · {source}");
+            return;
+        }
+        let bytes = terminal_payload(text);
 
         let preset = self
             .default_agent
@@ -2349,6 +2368,17 @@ fn terminal_spec(command: &str, cols: u16, rows: u16, cwd: Option<PathBuf>) -> T
         spec = spec.with_cwd(cwd);
     }
     spec
+}
+
+/// Bytes sent to a PTY for a note/agent payload: normalized newlines and a
+/// trailing carriage return so the shell executes the text.
+fn terminal_payload(text: &str) -> Vec<u8> {
+    let mut payload: String = text.chars().take(65_536).collect();
+    payload = payload.replace("\r\n", "\r").replace('\n', "\r");
+    if !payload.ends_with('\r') {
+        payload.push('\r');
+    }
+    payload.into_bytes()
 }
 
 fn resolve_vault_root() -> PathBuf {

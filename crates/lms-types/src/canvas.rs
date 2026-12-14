@@ -308,7 +308,18 @@ impl CanvasNode {
     }
 
     /// Human readable card title, derived from the node payload.
+    ///
+    /// An explicit `label` (set through the rename action) always wins, so
+    /// renaming never mutates the underlying file/command.
     pub fn title(&self) -> String {
+        if let Some(label) = self
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            return label.to_owned();
+        }
         if self.is_scratchpad() {
             return "Scratchpad".to_owned();
         }
@@ -783,5 +794,27 @@ mod tests {
         assert!(doc.scratchpad().is_some());
         assert_eq!(doc.markdown_nodes().count(), 1);
         assert_eq!(doc.nodes[1].title(), "План_MVP");
+    }
+
+    #[test]
+    fn explicit_label_overrides_derived_title() {
+        let mut note = CanvasNode::new_text(
+            NodeId::new("n-label").expect("id"),
+            0.0,
+            0.0,
+            300.0,
+            200.0,
+            "# Derived title\nbody",
+        );
+        assert_eq!(note.title(), "Derived title");
+        note.label = Some("  Renamed  ".to_owned());
+        assert_eq!(note.title(), "Renamed");
+        note.label = Some("   ".to_owned());
+        assert_eq!(note.title(), "Derived title");
+
+        let json = serde_json::to_string(&note).expect("serialize");
+        assert!(json.contains("\"label\":\"   \""), "{json}");
+        let back: CanvasNode = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, note);
     }
 }

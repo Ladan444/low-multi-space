@@ -262,6 +262,28 @@ impl TerminalSnapshot {
         }
         out
     }
+
+    /// Visible screen text for the clipboard: trailing spaces per line and
+    /// trailing blank lines are dropped, internal blank lines are kept.
+    pub fn clipboard_text(&self) -> String {
+        let mut lines: Vec<String> = (0..self.rows)
+            .map(|row| {
+                let mut line = String::with_capacity(self.cols);
+                for col in 0..self.cols {
+                    if let Some(cell) = self.cell(row, col) {
+                        if !cell.spacer {
+                            line.push(cell.ch);
+                        }
+                    }
+                }
+                line.trim_end().to_owned()
+            })
+            .collect();
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
 }
 
 /// 2k lines is enough for normal terminal use while keeping the per-session
@@ -788,6 +810,27 @@ mod tests {
         // The title listener lives inside the Term; the public snapshot keeps
         // the grid contract. Title is validated by the terminal UI separately.
         assert_eq!(model.columns(), 20);
+    }
+
+    #[test]
+    fn clipboard_text_trims_padding_and_keeps_inner_blank_lines() {
+        let mut model = TerminalModel::new(12, 4, 100);
+        model.feed(b"alpha\r\n\r\nbeta");
+        let snapshot = model.snapshot();
+        assert_eq!(snapshot.clipboard_text(), "alpha\n\nbeta");
+        assert_eq!(snapshot.row_hashes.len(), snapshot.rows);
+        assert_ne!(snapshot.row_hashes[0], snapshot.row_hashes[2]);
+    }
+
+    #[test]
+    fn row_hashes_change_only_for_touched_rows() {
+        let mut model = TerminalModel::new(12, 3, 100);
+        model.feed(b"one\r\ntwo");
+        let first = model.snapshot();
+        model.feed(b"!");
+        let second = model.snapshot();
+        assert_eq!(first.row_hashes[0], second.row_hashes[0]);
+        assert_ne!(first.row_hashes[1], second.row_hashes[1]);
     }
 
     #[test]
