@@ -166,6 +166,10 @@ fn dim(color: RgbColor) -> RgbColor {
     )
 }
 
+fn mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x0100_0000_01b3)
+}
+
 /// One rendered terminal cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalCell {
@@ -207,6 +211,8 @@ pub struct TerminalSnapshot {
     pub cursor: Option<(usize, usize)>,
     pub display_offset: usize,
     pub title: Option<String>,
+    /// Stable per-row hashes used by the UI galley cache.
+    pub row_hashes: Vec<u64>,
 }
 
 impl TerminalSnapshot {
@@ -218,6 +224,7 @@ impl TerminalSnapshot {
             cursor: None,
             display_offset: 0,
             title: None,
+            row_hashes: vec![0; rows],
         }
     }
 
@@ -257,6 +264,11 @@ impl TerminalSnapshot {
     }
 }
 
+/// 2k lines is enough for normal terminal use while keeping the per-session
+/// scrollback bounded (alacritty stores full cell rows in history).
+pub const DEFAULT_SCROLLBACK_LINES: usize = 2_000;
+pub const MAX_SCROLLBACK_LINES: usize = 10_000;
+
 /// Events emitted by a terminal session.
 #[derive(Debug, Clone)]
 pub enum TerminalEvent {
@@ -293,7 +305,7 @@ impl TerminalSpec {
             env: Vec::new(),
             cols: cols.max(2),
             rows: rows.max(1),
-            scrollback: 10_000,
+            scrollback: DEFAULT_SCROLLBACK_LINES,
         }
     }
 
@@ -305,7 +317,7 @@ impl TerminalSpec {
             env: Vec::new(),
             cols: cols.max(2),
             rows: rows.max(1),
-            scrollback: 10_000,
+            scrollback: DEFAULT_SCROLLBACK_LINES,
         }
     }
 
@@ -315,7 +327,7 @@ impl TerminalSpec {
     }
 
     pub fn with_scrollback(mut self, lines: usize) -> Self {
-        self.scrollback = lines.max(100);
+        self.scrollback = lines.clamp(100, MAX_SCROLLBACK_LINES);
         self
     }
 }
@@ -462,6 +474,29 @@ impl TerminalModel {
         };
 
         let title = self.title.lock().ok().and_then(|title| title.clone());
+        let mut row_hashes = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for col in 0..cols {
+                let cell = &cells[row * cols + col];
+                hash = mix(hash, u64::from(cell.ch as u32));
+                hash = mix(hash, u64::from(cell.fg.r));
+                hash = mix(hash, u64::from(cell.fg.g));
+                hash = mix(hash, u64::from(cell.fg.b));
+                hash = mix(hash, u64::from(cell.bg.r));
+                hash = mix(hash, u64::from(cell.bg.g));
+                hash = mix(hash, u64::from(cell.bg.b));
+                let flags = u64::from(cell.bold as u8)
+                    | (u64::from(cell.italic as u8) << 1)
+                    | (u64::from(cell.underline as u8) << 2)
+                    | (u64::from(cell.inverse as u8) << 3)
+                    | (u64::from(cell.hidden as u8) << 4)
+                    | (u64::from(cell.wide as u8) << 5)
+                    | (u64::from(cell.spacer as u8) << 6);
+                hash = mix(hash, flags);
+            }
+            row_hashes.push(hash);
+        }
 
         TerminalSnapshot {
             cols,
@@ -470,6 +505,7 @@ impl TerminalModel {
             cursor,
             display_offset: content.display_offset,
             title,
+            row_hashes,
         }
     }
 

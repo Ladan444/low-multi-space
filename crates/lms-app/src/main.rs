@@ -15,6 +15,12 @@ fn main() -> eframe::Result {
             .with_min_inner_size([1120.0, 720.0])
             .with_title("LOW-MULTI-SPACE"),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::WgpuConfiguration::default().with_surface_config(
+            eframe::SurfaceConfig {
+                present_mode: eframe::wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: Some(2),
+            },
+        ),
         ..Default::default()
     };
 

@@ -70,6 +70,11 @@ pub struct CanvasStats {
     pub lod: Lod,
     pub zoom: f32,
     pub fps: f32,
+    pub grid_ms: f32,
+    pub cards_ms: f32,
+    pub terminal_ms: f32,
+    pub markdown_ms: f32,
+    pub minimap_ms: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +191,19 @@ impl CanvasState {
             world.y - 110.0,
             320.0,
             220.0,
+            "",
+        );
+        self.add_card(node, true)
+    }
+
+    /// Standalone scratchpad card at a world position (canvas context menu).
+    pub fn add_scratchpad_card_at(&mut self, world: WorldPos) -> NodeId {
+        let node = CanvasNode::new_scratchpad(
+            NodeId::new_random(),
+            world.x - 190.0,
+            world.y - 150.0,
+            380.0,
+            300.0,
             "",
         );
         self.add_card(node, true)
@@ -759,9 +777,11 @@ impl CanvasState {
         }
 
         // Grid + culled cards.
+        let grid_start = Instant::now();
         if self.show_grid {
             grid::paint(&painter, rect, &self.camera, &self.palette);
         }
+        let grid_ms = grid_start.elapsed().as_secs_f32() * 1000.0;
 
         let visible_world = self.camera.visible_world(rect);
         let mut order: Vec<usize> = self
@@ -782,8 +802,14 @@ impl CanvasState {
         let mut resizes: Vec<(NodeId, f32, f32)> = Vec::new();
         let mut runner_command_update: Option<(NodeId, String)> = None;
         let terminal_focused = self.terminal_focus.clone();
+        let mut cards_ms = 0.0f32;
+        let mut terminal_ms = 0.0f32;
+        let mut markdown_ms = 0.0f32;
 
         for index in order.iter().copied() {
+            let card_start = Instant::now();
+            let is_terminal = self.doc.nodes[index].is_terminal();
+            let is_markdown = self.doc.nodes[index].is_markdown();
             let id = self.doc.nodes[index].id.clone();
             let selected = self.selection.contains(&id);
             let highlighted = self
@@ -960,6 +986,14 @@ impl CanvasState {
             if outcome.clicked || outcome.drag_started {
                 selection_action = Some((id.clone(), shift));
             }
+
+            let card_ms = card_start.elapsed().as_secs_f32() * 1000.0;
+            cards_ms += card_ms;
+            if is_terminal {
+                terminal_ms += card_ms;
+            } else if is_markdown {
+                markdown_ms += card_ms;
+            }
         }
 
         for (id, dx, dy) in moves {
@@ -1019,6 +1053,7 @@ impl CanvasState {
         }
 
         // Minimap.
+        let minimap_start = Instant::now();
         if let Some(map_rect) = minimap_rect {
             let response = minimap::show(
                 &painter,
@@ -1043,6 +1078,7 @@ impl CanvasState {
         }
 
         // Hints.
+        let minimap_ms = minimap_start.elapsed().as_secs_f32() * 1000.0;
         painter.text(
             pos2(rect.left() + 14.0, rect.bottom() - 12.0),
             Align2::LEFT_BOTTOM,
@@ -1071,6 +1107,11 @@ impl CanvasState {
             lod,
             zoom,
             fps: self.fps_smoothed,
+            grid_ms,
+            cards_ms,
+            terminal_ms,
+            markdown_ms,
+            minimap_ms,
         };
         self.stats
     }

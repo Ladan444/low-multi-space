@@ -5,6 +5,7 @@
 //! `Ui`. The function is deliberately free of document/state mutation: it
 //! reports interactions back to [`crate::CanvasState`].
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use egui::text::LayoutJob;
@@ -12,7 +13,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rect, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, TextEdit, TextFormat, TextStyle, Ui, UiBuilder, Vec2, pos2, vec2,
 };
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use egui_commonmark::{CommonMarkCache, CommonMarkScrollOptions, CommonMarkViewer};
 use lms_pty::{AgentPreset, TerminalSnapshot};
 use lms_types::{CanvasNode, NodeType};
 
@@ -42,6 +43,28 @@ pub struct TerminalView {
     pub error: Option<String>,
     pub pid: Option<u32>,
     pub last_resize: Option<Instant>,
+    cache: TerminalRenderCache,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalCacheKey {
+    cols: u16,
+    rows: u16,
+    font_bits: u32,
+    char_width_bits: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TerminalRowCache {
+    hash: u64,
+    backgrounds: Vec<(usize, usize, Color32)>,
+    galley: Option<Arc<egui::Galley>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TerminalRenderCache {
+    key: Option<TerminalCacheKey>,
+    rows: Vec<TerminalRowCache>,
 }
 
 impl Default for TerminalView {
@@ -55,6 +78,7 @@ impl Default for TerminalView {
             error: None,
             pid: None,
             last_resize: None,
+            cache: TerminalRenderCache::default(),
         }
     }
 }
@@ -513,13 +537,16 @@ pub fn show_card(
                         } else {
                             match runtime.mode {
                                 CardMode::Preview => {
-                                    ScrollArea::vertical()
-                                        .id_salt(("lms-md-preview", node.id.as_str()))
-                                        .auto_shrink([false, false])
-                                        .show(&mut child, |ui| {
-                                            ui.style_mut().url_in_tooltip = true;
-                                            CommonMarkViewer::new().show(ui, cache, &runtime.text);
-                                        });
+                                    child.style_mut().url_in_tooltip = true;
+                                    let options =
+                                        CommonMarkScrollOptions::default().viewport_cache(true);
+                                    CommonMarkViewer::new().show_scrollable(
+                                        child.scope_id().with(("lms-md-preview", node.id.as_str())),
+                                        &mut child,
+                                        cache,
+                                        &options,
+                                        &runtime.text,
+                                    );
                                 }
                                 CardMode::Edit => {
                                     if text_editor(&mut child, &mut runtime.text, true, body_rect) {
@@ -690,79 +717,56 @@ fn show_terminal(
         bg: background,
     };
 
+    let cache_key = TerminalCacheKey {
+        cols,
+        rows,
+        font_bits: font_size.to_bits(),
+        char_width_bits: char_width.to_bits(),
+    };
+    if runtime.terminal.cache.key != Some(cache_key) {
+        runtime.terminal.cache.key = Some(cache_key);
+        runtime.terminal.cache.rows.clear();
+        runtime
+            .terminal
+            .cache
+            .rows
+            .resize_with(visible_rows, TerminalRowCache::default);
+    } else if runtime.terminal.cache.rows.len() != visible_rows {
+        runtime
+            .terminal
+            .cache
+            .rows
+            .resize_with(visible_rows, TerminalRowCache::default);
+    }
+
     for row in 0..visible_rows {
         let y = body_rect.top() + row as f32 * row_height;
-
-        // Background runs.
-        let mut run_start = 0usize;
-        let mut run_bg = cell_colors(&snapshot, row, 0, default_cell).bg;
-        for col in 1..=visible_cols {
-            let bg = if col < visible_cols {
-                cell_colors(&snapshot, row, col, default_cell).bg
+        let row_hash = snapshot.row_hashes.get(row).copied().unwrap_or(0);
+        let cached = &mut runtime.terminal.cache.rows[row];
+        if cached.hash != row_hash || cached.galley.is_none() {
+            let (backgrounds, job) =
+                build_terminal_row(snapshot, row, visible_cols, &font, default_cell, background);
+            cached.backgrounds = backgrounds;
+            cached.hash = row_hash;
+            cached.galley = if job.text.is_empty() {
+                None
             } else {
-                background
+                Some(ui.fonts_mut(|fonts| fonts.layout_job(job)))
             };
-            if bg != run_bg {
-                if run_bg != background {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            pos2(body_rect.left() + run_start as f32 * char_width, y),
-                            vec2((col - run_start) as f32 * char_width, row_height),
-                        ),
-                        0,
-                        run_bg,
-                    );
-                }
-                run_start = col;
-                run_bg = bg;
-            }
         }
 
-        // Foreground runs.
-        let mut job = LayoutJob::default();
-        job.wrap.max_width = f32::INFINITY;
-        let mut run = String::new();
-        let mut run_fg = cell_colors(&snapshot, row, 0, default_cell).fg;
-        for col in 0..visible_cols {
-            let cell = snapshot.cell(row, col);
-            let colors = cell_colors(&snapshot, row, col, default_cell);
-            if colors.fg != run_fg {
-                if !run.is_empty() {
-                    job.append(
-                        &run,
-                        0.0,
-                        TextFormat {
-                            font_id: font.clone(),
-                            color: run_fg,
-                            ..Default::default()
-                        },
-                    );
-                    run.clear();
-                }
-                run_fg = colors.fg;
-            }
-            if let Some(cell) = cell {
-                if !cell.spacer {
-                    run.push(if cell.hidden { ' ' } else { cell.ch });
-                }
-            } else {
-                run.push(' ');
-            }
-        }
-        if !run.is_empty() {
-            job.append(
-                &run,
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: run_fg,
-                    ..Default::default()
-                },
+        for (start, end, color) in &cached.backgrounds {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    pos2(body_rect.left() + *start as f32 * char_width, y),
+                    vec2((*end - *start) as f32 * char_width, row_height),
+                ),
+                0,
+                *color,
             );
         }
-        if !job.text.is_empty() {
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            painter.galley(pos2(body_rect.left(), y), galley, palette.text);
+        if let Some(galley) = &cached.galley {
+            painter.galley(pos2(body_rect.left(), y), Arc::clone(galley), palette.text);
         }
     }
 
@@ -815,6 +819,79 @@ fn show_terminal(
             palette.text_faint,
         );
     }
+}
+
+fn build_terminal_row(
+    snapshot: &TerminalSnapshot,
+    row: usize,
+    visible_cols: usize,
+    font: &FontId,
+    default_cell: TerminalCellColors,
+    background: Color32,
+) -> (Vec<(usize, usize, Color32)>, LayoutJob) {
+    if visible_cols == 0 {
+        return (Vec::new(), LayoutJob::default());
+    }
+    let mut backgrounds = Vec::new();
+    let mut run_start = 0usize;
+    let mut run_bg = cell_colors(snapshot, row, 0, default_cell).bg;
+    for col in 1..=visible_cols {
+        let bg = if col < visible_cols {
+            cell_colors(snapshot, row, col, default_cell).bg
+        } else {
+            background
+        };
+        if bg != run_bg {
+            if run_bg != background {
+                backgrounds.push((run_start, col, run_bg));
+            }
+            run_start = col;
+            run_bg = bg;
+        }
+    }
+
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let mut run = String::new();
+    let mut run_fg = cell_colors(snapshot, row, 0, default_cell).fg;
+    for col in 0..visible_cols {
+        let cell = snapshot.cell(row, col);
+        let colors = cell_colors(snapshot, row, col, default_cell);
+        if colors.fg != run_fg {
+            if !run.is_empty() {
+                job.append(
+                    &run,
+                    0.0,
+                    TextFormat {
+                        font_id: font.clone(),
+                        color: run_fg,
+                        ..Default::default()
+                    },
+                );
+                run.clear();
+            }
+            run_fg = colors.fg;
+        }
+        if let Some(cell) = cell {
+            if !cell.spacer {
+                run.push(if cell.hidden { ' ' } else { cell.ch });
+            }
+        } else {
+            run.push(' ');
+        }
+    }
+    if !run.is_empty() {
+        job.append(
+            &run,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color: run_fg,
+                ..Default::default()
+            },
+        );
+    }
+    (backgrounds, job)
 }
 
 #[derive(Debug, Clone, Copy)]

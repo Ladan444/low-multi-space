@@ -2,7 +2,7 @@
 //! non-blocking Tokio bridge, spatial canvas, scratchpad, vault tree and the
 //! Spotlight omnibar.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +54,120 @@ pub struct LmsApp {
     spotlight: SpotlightState,
     spotlight_cache: CommonMarkCache,
     pending_terminal_input: Vec<(NodeId, Vec<u8>)>,
+    perf: PerfStats,
+    perf_pan: bool,
+}
+
+struct PerfStats {
+    show: bool,
+    log_enabled: bool,
+    frame_ms: VecDeque<f32>,
+    update_ms: VecDeque<f32>,
+    redraws: VecDeque<Instant>,
+    last_frame_start: Option<Instant>,
+    last_frame_ms: f32,
+    last_update_ms: f32,
+    last_log: Option<Instant>,
+    bench_phase: f32,
+}
+
+impl Default for PerfStats {
+    fn default() -> Self {
+        Self {
+            show: false,
+            log_enabled: std::env::var_os("LMS_PERF_LOG").is_some(),
+            frame_ms: VecDeque::with_capacity(120),
+            update_ms: VecDeque::with_capacity(120),
+            redraws: VecDeque::with_capacity(256),
+            last_frame_start: None,
+            last_frame_ms: 0.0,
+            last_update_ms: 0.0,
+            last_log: None,
+            bench_phase: 0.0,
+        }
+    }
+}
+
+impl PerfStats {
+    fn begin_frame(&mut self, now: Instant) {
+        if let Some(last) = self.last_frame_start {
+            let ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            self.last_frame_ms = ms;
+            push_ring(&mut self.frame_ms, ms);
+        }
+        self.last_frame_start = Some(now);
+        self.redraws.push_back(now);
+        while self
+            .redraws
+            .front()
+            .is_some_and(|time| now.duration_since(*time).as_secs_f32() > 1.0)
+        {
+            self.redraws.pop_front();
+        }
+    }
+
+    fn finish_update(&mut self, ms: f32) {
+        self.last_update_ms = ms;
+        push_ring(&mut self.update_ms, ms);
+    }
+
+    fn fps(&self) -> f32 {
+        if self.last_frame_ms > 0.0 {
+            1000.0 / self.last_frame_ms
+        } else {
+            0.0
+        }
+    }
+
+    fn redraws_per_sec(&self) -> usize {
+        self.redraws.len()
+    }
+
+    fn percentile(values: &VecDeque<f32>, percentile: f32) -> f32 {
+        if values.is_empty() {
+            return 0.0;
+        }
+        let mut sorted: Vec<f32> = values.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let index = ((sorted.len() - 1) as f32 * percentile).round() as usize;
+        sorted[index.min(sorted.len() - 1)]
+    }
+
+    fn maybe_log(&mut self, stats: lms_canvas::CanvasStats) {
+        if !self.log_enabled {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_log
+            .is_some_and(|last| now.duration_since(last).as_secs_f32() < 1.0)
+        {
+            return;
+        }
+        self.last_log = Some(now);
+        log::info!(
+            "perf frame={:.2}ms p50={:.2}ms p95={:.2}ms update={:.2}ms redraws={}/s grid={:.2}ms cards={:.2}ms terminal={:.2}ms markdown={:.2}ms minimap={:.2}ms nodes={}/{}",
+            self.last_frame_ms,
+            Self::percentile(&self.frame_ms, 0.50),
+            Self::percentile(&self.frame_ms, 0.95),
+            self.last_update_ms,
+            self.redraws_per_sec(),
+            stats.grid_ms,
+            stats.cards_ms,
+            stats.terminal_ms,
+            stats.markdown_ms,
+            stats.minimap_ms,
+            stats.visible_nodes,
+            stats.total_nodes,
+        );
+    }
+}
+
+fn push_ring(ring: &mut VecDeque<f32>, value: f32) {
+    if ring.len() == 120 {
+        ring.pop_front();
+    }
+    ring.push_back(value);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +392,8 @@ impl LmsApp {
             spotlight: SpotlightState::default(),
             spotlight_cache: CommonMarkCache::default(),
             pending_terminal_input: Vec::new(),
+            perf: PerfStats::default(),
+            perf_pan: std::env::var_os("LMS_PERF_PAN").is_some(),
         }
     }
 
@@ -580,6 +696,9 @@ impl LmsApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if !self.workspace_loaded {
             return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+            self.perf.show = !self.perf.show;
         }
         let ctrl_space = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space));
         let ctrl_k = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
@@ -1255,6 +1374,78 @@ impl LmsApp {
         });
     }
 
+    /// Synthetic camera pan/zoom used for perf measurements (`LMS_PERF_PAN=1`).
+    /// Keeps the viewport orbiting near the workspace so cards stay on screen.
+    fn perf_bench_step(&mut self, ctx: &egui::Context) {
+        let dt = (self.perf.last_frame_ms * 0.001).clamp(0.001, 0.05);
+        self.perf.bench_phase = (self.perf.bench_phase + dt) % 6_283.185;
+        let angle = self.perf.bench_phase * 0.6;
+        let center = lms_types::WorldPos::new(
+            f64::from(260.0 * angle.cos()),
+            f64::from(180.0 * angle.sin()),
+        );
+        self.state.camera.set_center_immediate(center);
+        let zoom = 0.9 + 0.35 * (self.perf.bench_phase * 0.45).sin();
+        self.state.camera.set_zoom_immediate(zoom.clamp(0.4, 2.0));
+        ctx.request_repaint();
+    }
+
+    fn perf_panel(&mut self, ctx: &egui::Context) {
+        if !self.perf.show {
+            return;
+        }
+        let stats = self.state.stats;
+        let p50 = PerfStats::percentile(&self.perf.frame_ms, 0.50);
+        let p95 = PerfStats::percentile(&self.perf.frame_ms, 0.95);
+        egui::Window::new("Performance · F3")
+            .id(egui::Id::unique("lms-perf-panel"))
+            .default_pos(egui::pos2(24.0, 76.0))
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "frame {:.2} ms  ·  p50 {:.2} ms  ·  p95 {:.2} ms",
+                        self.perf.last_frame_ms, p50, p95
+                    ))
+                    .monospace(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "update {:.2} ms  ·  redraws {}/s  ·  {:.0} FPS",
+                        self.perf.last_update_ms,
+                        self.perf.redraws_per_sec(),
+                        self.perf.fps()
+                    ))
+                    .monospace(),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "grid {:.2} ms  ·  cards {:.2} ms",
+                        stats.grid_ms, stats.cards_ms
+                    ))
+                    .monospace(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "terminal {:.2} ms  ·  markdown {:.2} ms  ·  minimap {:.2} ms",
+                        stats.terminal_ms, stats.markdown_ms, stats.minimap_ms
+                    ))
+                    .monospace(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} visible / {} nodes  ·  {}",
+                        stats.visible_nodes,
+                        stats.total_nodes,
+                        stats.lod.as_str()
+                    ))
+                    .small()
+                    .color(self.state.palette.text_weak),
+                );
+            });
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let palette = self.state.palette;
         ui.horizontal(|ui| {
@@ -1281,7 +1472,7 @@ impl LmsApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let stats = self.state.stats;
                 ui.label(
-                    RichText::new(format!("{:.0} FPS", stats.fps.max(0.0)))
+                    RichText::new(format!("{:.0} FPS", self.perf.fps().max(0.0)))
                         .small()
                         .monospace()
                         .color(palette.text_faint),
@@ -1852,6 +2043,8 @@ impl LmsApp {
 impl eframe::App for LmsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.perf.begin_frame(Instant::now());
+        let update_start = Instant::now();
         self.poll_core();
         self.poll_watcher();
         self.handle_shortcuts(&ctx);
@@ -1908,6 +2101,10 @@ impl eframe::App for LmsApp {
             });
         self.vault_tree_open = tree_open && !close_tree;
 
+        if self.perf_pan && self.workspace_loaded {
+            self.perf_bench_step(&ctx);
+        }
+
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.state.ui(ui);
             if !self.workspace_loaded {
@@ -1932,7 +2129,12 @@ impl eframe::App for LmsApp {
         self.take_save_shortcut(&ctx);
         self.tick_spotlight_search(&ctx);
         self.show_spotlight(&ctx);
+        self.perf_panel(&ctx);
         self.autosave(&ctx);
+        self.perf
+            .finish_update(update_start.elapsed().as_secs_f32() * 1000.0);
+        let stats = self.state.stats;
+        self.perf.maybe_log(stats);
     }
 
     fn on_exit(&mut self) {
@@ -2344,6 +2546,8 @@ mod tests {
             spotlight,
             spotlight_cache: CommonMarkCache::default(),
             pending_terminal_input: Vec::new(),
+            perf: PerfStats::default(),
+            perf_pan: false,
         }
     }
 

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use egui::Context;
 use lms_pty::{
     AgentPreset, RunnerControl, RunnerError, RunnerEvent, RunnerEventSink, RunnerSpec,
@@ -218,7 +218,7 @@ impl CoreBridge {
                 log::error!("failed to start tokio runtime: {error}");
                 let (request_tx, _request_rx) = unbounded::<CoreRequest>();
                 drop(request_tx);
-                let (event_tx, event_rx) = unbounded::<CoreEvent>();
+                let (event_tx, event_rx) = bounded::<CoreEvent>(4096);
                 drop(event_tx);
                 return Self {
                     requests: None,
@@ -234,7 +234,7 @@ impl CoreBridge {
         };
 
         let (request_tx, request_rx) = unbounded::<CoreRequest>();
-        let (event_tx, event_rx) = unbounded::<CoreEvent>();
+        let (event_tx, event_rx) = bounded::<CoreEvent>(4096);
         let handle = runtime.handle().clone();
         let thread_registry = Arc::clone(&registry);
         let thread_cache = Arc::clone(&index_cache);
@@ -417,8 +417,24 @@ fn spawn_request(
 }
 
 fn send_event(events: &Sender<CoreEvent>, repaint: &Context, event: CoreEvent) {
-    if events.send(event).is_ok() {
-        repaint.request_repaint();
+    let streaming = matches!(
+        &event,
+        CoreEvent::TerminalSnapshot { .. }
+            | CoreEvent::RunnerStdout { .. }
+            | CoreEvent::RunnerStderr { .. }
+    );
+    match events.try_send(event) {
+        Ok(()) => repaint.request_repaint(),
+        Err(TrySendError::Full(event)) => {
+            if !streaming {
+                // Critical events (save/exit/error) must not be dropped. The
+                // bounded queue is drained by the UI every frame.
+                if events.send(event).is_ok() {
+                    repaint.request_repaint();
+                }
+            }
+        }
+        Err(TrySendError::Disconnected(_)) => {}
     }
 }
 

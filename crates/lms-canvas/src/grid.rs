@@ -5,7 +5,7 @@
 //! sparse. When minor cells are too small to be legible we only draw the major
 //! lines, which keeps vertex counts low at 180 Hz.
 
-use egui::{CornerRadius, Painter, Rect, Stroke, StrokeKind};
+use egui::{CornerRadius, Mesh, Painter, Rect, Stroke, StrokeKind, Vec2};
 use lms_types::WorldPos;
 
 use crate::camera::Camera;
@@ -24,7 +24,7 @@ const BASE_STEP: f64 = 20.0;
 const MIN_SCREEN_SPACING: f64 = 12.0;
 const MAX_SCREEN_SPACING: f64 = 100.0;
 const MIN_DOT_SPACING: f64 = 18.0;
-const MAX_DOTS: usize = 9000;
+const MAX_DOTS: usize = 6000;
 
 /// Pick grid spacing for the current zoom level.
 pub fn grid_for_zoom(zoom: f32) -> GridSpec {
@@ -96,6 +96,7 @@ pub fn paint(painter: &Painter, rect: Rect, camera: &Camera, palette: &Palette) 
     let start_x = (visible.min.x / spec.minor).floor() * spec.minor;
     let start_y = (visible.min.y / spec.minor).floor() * spec.minor;
     let dot = palette.grid_dot;
+    let mut mesh = Mesh::default();
     let mut y = start_y;
     let mut rows = 0;
     while y <= visible.max.y && rows < 1024 {
@@ -103,12 +104,15 @@ pub fn paint(painter: &Painter, rect: Rect, camera: &Camera, palette: &Palette) 
         let mut cols = 0;
         while x <= visible.max.x && cols < 1024 {
             let p = camera.world_to_screen(WorldPos::new(x, y), rect);
-            painter.circle_filled(p, radius, dot);
+            mesh.add_colored_rect(Rect::from_center_size(p, Vec2::splat(radius * 2.0)), dot);
             x += spec.minor;
             cols += 1;
         }
         y += spec.minor;
         rows += 1;
+    }
+    if !mesh.is_empty() {
+        painter.add(mesh);
     }
 }
 
