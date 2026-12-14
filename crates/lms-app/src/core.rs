@@ -397,10 +397,9 @@ fn spawn_request(
                 start_runner(id, spec, runners, bus, events, repaint);
             }
             CoreRequest::CancelHeadless { id } => {
-                if let Ok(mut map) = runners.lock() {
-                    if let Some(control) = map.remove(&id) {
-                        control.cancel();
-                    }
+                let control = runners.lock().ok().and_then(|mut map| map.remove(&id));
+                if let Some(control) = control {
+                    let _ = tokio::task::spawn_blocking(move || control.cancel()).await;
                 }
             }
             other => {

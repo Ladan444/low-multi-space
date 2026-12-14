@@ -325,6 +325,7 @@ impl LmsApp {
                 }
                 CoreEvent::TerminalSpawned { id, pid } => {
                     self.state.set_terminal_spawned(&id, pid);
+                    self.error = None;
                     self.status = match pid {
                         Some(pid) => format!("PTY запущен · pid {pid}"),
                         None => "PTY запущен".to_owned(),
@@ -358,6 +359,7 @@ impl LmsApp {
                 }
                 CoreEvent::RunnerStarted { id, pid } => {
                     self.state.set_runner_started(&id);
+                    self.error = None;
                     self.status = match pid {
                         Some(pid) => format!("runner · pid {pid}"),
                         None => "runner запущен".to_owned(),
@@ -1117,6 +1119,7 @@ impl LmsApp {
             .state
             .add_terminal_card_with_command(center, &preset.command);
         self.state.focus_terminal(&terminal);
+        self.state.select_node(&terminal, true);
         self.pending_terminal_input.push((terminal, bytes));
         self.status = format!("Send to Agent · {} · {source}", preset.name);
     }

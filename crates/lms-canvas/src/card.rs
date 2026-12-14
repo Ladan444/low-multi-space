@@ -301,7 +301,7 @@ pub fn show_card(
             header_ui.set_clip_rect(send_rect.intersect(canvas_rect));
             apply_zoom(&mut header_ui, zoom * 0.82);
             if header_ui
-                .button("→ Agent")
+                .button("Send")
                 .on_hover_text("Send to Terminal / Agent")
                 .clicked()
             {

@@ -278,6 +278,9 @@ impl CanvasState {
         if let Some(runtime) = self.runtime.get_mut(id) {
             runtime.terminal.exited = Some(code);
         }
+        if self.terminal_focus.as_ref() == Some(id) {
+            self.terminal_focus = None;
+        }
     }
 
     pub fn set_terminal_spawned(&mut self, id: &NodeId, pid: Option<u32>) {
@@ -291,6 +294,9 @@ impl CanvasState {
         if let Some(runtime) = self.runtime.get_mut(id) {
             runtime.terminal.error = Some(message.into());
             runtime.terminal.exited = None;
+        }
+        if self.terminal_focus.as_ref() == Some(id) {
+            self.terminal_focus = None;
         }
     }
 
@@ -854,13 +860,33 @@ impl CanvasState {
                     selection_action = Some((id.clone(), shift));
                 }
                 if outcome.terminal_restart {
+                    let cols = runtime.terminal.requested_cols;
+                    let rows = runtime.terminal.requested_rows;
                     runtime.terminal.reset();
-                    self.requests.push(CanvasRequest::TerminalClose { id: id.clone() });
+                    runtime.terminal.requested_cols = cols;
+                    runtime.terminal.requested_rows = rows;
+                    runtime.terminal.spawn_requested = true;
+                    self.requests.push(CanvasRequest::TerminalSpawn {
+                        id: id.clone(),
+                        command: command.clone(),
+                        cols,
+                        rows,
+                    });
                 }
                 if let Some(preset) = outcome.terminal_preset {
-                    self.doc.nodes[index].set_lms_command(preset);
+                    let cols = runtime.terminal.requested_cols;
+                    let rows = runtime.terminal.requested_rows;
+                    self.doc.nodes[index].set_lms_command(preset.clone());
                     runtime.terminal.reset();
-                    self.requests.push(CanvasRequest::TerminalClose { id: id.clone() });
+                    runtime.terminal.requested_cols = cols;
+                    runtime.terminal.requested_rows = rows;
+                    runtime.terminal.spawn_requested = true;
+                    self.requests.push(CanvasRequest::TerminalSpawn {
+                        id: id.clone(),
+                        command: preset,
+                        cols,
+                        rows,
+                    });
                     changed_doc = true;
                 }
                 if outcome.send_to_agent {
@@ -883,7 +909,7 @@ impl CanvasState {
                     });
                 }
                 if is_terminal
-                    && lod == Lod::Two
+                    && lod != Lod::Zero
                     && !runtime.terminal.spawn_requested
                     && runtime.terminal.error.is_none()
                     && runtime.terminal.exited.is_none()
