@@ -15,13 +15,16 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::Context;
 use lms_pty::{
+    AgentPreset, RunnerControl, RunnerError, RunnerEvent, RunnerEventSink, RunnerSpec,
     TerminalEvent, TerminalEventSink, TerminalSession, TerminalSnapshot, TerminalSpec,
+    run_headless,
 };
 use lms_types::{CanvasFile, NodeId, NodeValue};
 use lms_vault::{Vault, VaultIndex, WriteSuppressionRegistry};
-use lms_workflow::{RunSpec, WorkflowBus, run_headless};
+use lms_workflow::WorkflowBus;
+use serde::Deserialize;
 use tokio::runtime::{Handle, Runtime};
-use tokio::task::{AbortHandle, JoinError};
+use tokio::task::JoinError;
 
 #[derive(Debug, Clone)]
 struct CachedIndex {
@@ -93,8 +96,7 @@ pub enum CoreRequest {
     },
     RunHeadless {
         id: NodeId,
-        command: String,
-        cwd: PathBuf,
+        spec: RunnerSpec,
     },
     CancelHeadless {
         id: NodeId,
@@ -110,6 +112,8 @@ pub enum CoreEvent {
         notes: Vec<NotePayload>,
         scratchpad: Option<String>,
         warnings: Vec<String>,
+        agents: Vec<lms_pty::AgentPreset>,
+        default_agent: Option<String>,
     },
     NotesLoaded {
         notes: Vec<NotePayload>,
@@ -151,9 +155,20 @@ pub enum CoreEvent {
         id: NodeId,
         message: String,
     },
+    RunnerStarted {
+        id: NodeId,
+        pid: Option<u32>,
+    },
+    RunnerStdout {
+        id: NodeId,
+        line: String,
+    },
+    RunnerStderr {
+        id: NodeId,
+        line: String,
+    },
     RunnerFinished {
         id: NodeId,
-        output: String,
         success: bool,
         code: Option<i32>,
     },
@@ -178,7 +193,7 @@ pub struct CoreBridge {
     runtime: Option<Runtime>,
     startup_error: Option<String>,
     terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
-    runners: Arc<Mutex<HashMap<NodeId, AbortHandle>>>,
+    runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>>,
 }
 
 impl CoreBridge {
@@ -189,7 +204,8 @@ impl CoreBridge {
         let index_cache: Arc<Mutex<Option<CachedIndex>>> = Arc::new(Mutex::new(None));
         let terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let runners: Arc<Mutex<HashMap<NodeId, AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
+        let runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let bus = WorkflowBus::new(64);
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -300,8 +316,8 @@ impl Drop for CoreBridge {
             let _ = dispatcher.join();
         }
         if let Ok(mut runners) = self.runners.lock() {
-            for (_, handle) in runners.drain() {
-                handle.abort();
+            for (_, control) in runners.drain() {
+                control.cancel();
             }
         }
         if let Ok(mut terminals) = self.terminals.lock() {
@@ -320,7 +336,7 @@ fn spawn_request(
     registry: Arc<WriteSuppressionRegistry>,
     index_cache: Arc<Mutex<Option<CachedIndex>>>,
     terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
-    runners: Arc<Mutex<HashMap<NodeId, AbortHandle>>>,
+    runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>>,
     bus: WorkflowBus,
 ) {
     handle.spawn(async move {
@@ -377,16 +393,15 @@ fn spawn_request(
                     let _ = tokio::task::spawn_blocking(move || drop(session)).await;
                 }
             }
-            CoreRequest::RunHeadless { id, command, cwd } => {
-                start_runner(id, command, cwd, runners, bus, events, repaint);
+            CoreRequest::RunHeadless { id, spec } => {
+                start_runner(id, spec, runners, bus, events, repaint);
             }
             CoreRequest::CancelHeadless { id } => {
                 if let Ok(mut map) = runners.lock() {
-                    if let Some(handle) = map.remove(&id) {
-                        handle.abort();
+                    if let Some(control) = map.remove(&id) {
+                        control.cancel();
                     }
                 }
-                send_event(&events, &repaint, CoreEvent::RunnerCancelled { id });
             }
             other => {
                 let context = request_label(&other);
@@ -486,20 +501,46 @@ async fn spawn_terminal_session(
 
 fn start_runner(
     id: NodeId,
-    command: String,
-    cwd: PathBuf,
-    runners: Arc<Mutex<HashMap<NodeId, AbortHandle>>>,
+    spec: RunnerSpec,
+    runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>>,
     bus: WorkflowBus,
     events: Sender<CoreEvent>,
     repaint: Context,
 ) {
+    let control = RunnerControl::new();
+    if let Ok(mut map) = runners.lock() {
+        if let Some(previous) = map.insert(id.clone(), control.clone()) {
+            previous.cancel();
+        }
+    }
+
+    let sink_events = events.clone();
+    let sink_repaint = repaint.clone();
+    let sink_id = id.clone();
+    let sink: RunnerEventSink = Arc::new(move |event| {
+        let core_event = match event {
+            RunnerEvent::Started { pid } => CoreEvent::RunnerStarted {
+                id: sink_id.clone(),
+                pid,
+            },
+            RunnerEvent::StdoutLine(line) => CoreEvent::RunnerStdout {
+                id: sink_id.clone(),
+                line,
+            },
+            RunnerEvent::StderrLine(line) => CoreEvent::RunnerStderr {
+                id: sink_id.clone(),
+                line,
+            },
+        };
+        send_event(&sink_events, &sink_repaint, core_event);
+    });
+
     let runners_for_task = Arc::clone(&runners);
     let task_id = id.clone();
-    let task = tokio::spawn(async move {
-        let spec = RunSpec::shell(command)
-            .cwd(cwd)
-            .timeout(Duration::from_secs(300));
-        let event = match run_headless(spec).await {
+    let task_control = control.clone();
+    tokio::spawn(async move {
+        let result = run_headless(spec, task_control, sink).await;
+        let event = match result {
             Ok(output) => {
                 let payload = if output.stdout.trim().is_empty() {
                     output.stderr.clone()
@@ -507,20 +548,15 @@ fn start_runner(
                     output.stdout.clone()
                 };
                 bus.publish(task_id.clone(), Arc::new(NodeValue::text(payload)));
-                let combined = if output.stderr.trim().is_empty() {
-                    output.stdout
-                } else if output.stdout.trim().is_empty() {
-                    output.stderr
-                } else {
-                    format!("{}\n{}", output.stdout, output.stderr)
-                };
                 CoreEvent::RunnerFinished {
                     id: task_id.clone(),
-                    output: combined,
                     success: output.success,
                     code: output.code,
                 }
             }
+            Err(RunnerError::Cancelled) => CoreEvent::RunnerCancelled {
+                id: task_id.clone(),
+            },
             Err(error) => CoreEvent::RunnerError {
                 id: task_id.clone(),
                 message: error.to_string(),
@@ -531,12 +567,6 @@ fn start_runner(
         }
         send_event(&events, &repaint, event);
     });
-
-    if let Ok(mut map) = runners.lock() {
-        if let Some(previous) = map.insert(id, task.abort_handle()) {
-            previous.abort();
-        }
-    }
 }
 
 fn join_error_message(error: JoinError) -> String {
@@ -701,6 +731,7 @@ fn load_workspace(
         Ok(text) => Some(text),
         Err(_) => None,
     };
+    let (agents, default_agent) = load_agents(root, &mut warnings);
     // Keep the registry alive for the watcher that will be attached in Phase 2.
     let _ = registry;
     Ok(CoreEvent::WorkspaceLoaded {
@@ -709,7 +740,85 @@ fn load_workspace(
         notes,
         scratchpad,
         warnings,
+        agents,
+        default_agent,
     })
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AgentsFile {
+    default_shell: Option<String>,
+    default_agent: Option<String>,
+    custom: Option<String>,
+    #[serde(default)]
+    agents: Vec<AgentEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentEntry {
+    name: String,
+    command: String,
+}
+
+fn load_agents(
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> (Vec<AgentPreset>, Option<String>) {
+    let path = root.join(".low-multi-space").join("agents.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(content) => agent_presets_from_toml(Some(&content), warnings),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            agent_presets_from_toml(None, warnings)
+        }
+        Err(error) => {
+            warnings.push(format!("agents.toml: {error}"));
+            agent_presets_from_toml(None, warnings)
+        }
+    }
+}
+
+fn agent_presets_from_toml(
+    content: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> (Vec<AgentPreset>, Option<String>) {
+    let mut presets = AgentPreset::defaults();
+    let mut default_agent = None;
+    let Some(content) = content else {
+        return (presets, default_agent);
+    };
+    if content.trim().is_empty() {
+        return (presets, default_agent);
+    }
+    match toml::from_str::<AgentsFile>(content) {
+        Ok(config) => {
+            if let Some(shell) = config.default_shell {
+                set_preset(&mut presets, "Default Shell", shell);
+            }
+            if let Some(custom) = config.custom {
+                set_preset(&mut presets, "Custom Command", custom);
+            }
+            for entry in config.agents {
+                if entry.name.trim().is_empty() {
+                    continue;
+                }
+                set_preset(&mut presets, &entry.name, entry.command);
+            }
+            default_agent = config.default_agent;
+        }
+        Err(error) => warnings.push(format!("agents.toml: {error}")),
+    }
+    (presets, default_agent)
+}
+
+fn set_preset(presets: &mut Vec<AgentPreset>, name: &str, command: String) {
+    if let Some(preset) = presets
+        .iter_mut()
+        .find(|preset| preset.name.eq_ignore_ascii_case(name))
+    {
+        preset.command = command;
+    } else {
+        presets.push(AgentPreset::new(name, command));
+    }
 }
 
 fn read_notes(root: &PathBuf, rels: &[String]) -> Result<Vec<NotePayload>, String> {
@@ -894,24 +1003,33 @@ mod tests {
         });
 
         let runner_id = NodeId::new("runner").expect("id");
+        let spec = RunnerSpec::shell("echo lms-runner").cwd(std::env::temp_dir());
         bridge.send(CoreRequest::RunHeadless {
             id: runner_id.clone(),
-            command: "echo lms-runner".to_owned(),
-            cwd: std::env::temp_dir(),
+            spec,
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut finished = None;
+        let mut output = String::new();
         while Instant::now() < deadline && finished.is_none() {
             for event in bridge.drain() {
-                if let CoreEvent::RunnerFinished { id, output, success, code } = event {
-                    if id == runner_id {
-                        finished = Some((output, success, code));
+                match event {
+                    CoreEvent::RunnerStdout { id, line } if id == runner_id => {
+                        output.push_str(&line);
+                        output.push('\n');
                     }
+                    CoreEvent::RunnerFinished { id, success, code } if id == runner_id => {
+                        finished = Some((success, code));
+                    }
+                    CoreEvent::RunnerError { id, message } if id == runner_id => {
+                        panic!("runner error: {message}");
+                    }
+                    _ => {}
                 }
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        let (output, success, _code) = finished.expect("runner finished");
+        let (success, _code) = finished.expect("runner finished");
         assert!(success, "runner failed");
         assert!(output.contains("lms-runner"), "runner output: {output}");
     }

@@ -13,7 +13,7 @@ use egui::{
 };
 use egui::text::LayoutJob;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use lms_pty::TerminalSnapshot;
+use lms_pty::{AgentPreset, TerminalSnapshot};
 use lms_types::{CanvasNode, NodeType};
 
 use crate::camera::Camera;
@@ -145,6 +145,8 @@ pub struct CardOutcome {
     pub runner_run: bool,
     pub runner_stop: bool,
     pub runner_command_changed: bool,
+    pub terminal_preset: Option<String>,
+    pub send_to_agent: bool,
 }
 
 /// Render a single card and report interactions.
@@ -161,6 +163,7 @@ pub fn show_card(
     selected: bool,
     highlighted: bool,
     terminal_focused: bool,
+    agents: &[AgentPreset],
 ) -> CardOutcome {
     let screen = camera.world_to_screen_rect(node.world_rect(), canvas_rect);
     if screen.width() < 1.0 || screen.height() < 1.0 || !screen.intersects(canvas_rect) {
@@ -274,15 +277,49 @@ pub fn show_card(
         outcome.drag_delta = header_resp.drag_delta();
     }
 
+    // "Send to Terminal / Agent" for note-like cards.
+    let mut right_offset = 6.0f32;
+    let send_visible = (node.is_scratchpad() || node.is_markdown())
+        && lod == Lod::Two
+        && header.width() > 220.0;
+    if send_visible {
+        let send_width = (78.0 * zoom).clamp(54.0, 120.0);
+        let send_rect = Rect::from_min_max(
+            pos2(
+                header.right() - send_width - right_offset,
+                header.top() + 2.0,
+            ),
+            pos2(header.right() - right_offset, header.bottom() - 2.0),
+        );
+        if send_rect.width() > 24.0 {
+            let mut header_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("lms-send-agent", node.id.as_str()))
+                    .max_rect(send_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            header_ui.set_clip_rect(send_rect.intersect(canvas_rect));
+            apply_zoom(&mut header_ui, zoom * 0.82);
+            if header_ui
+                .button("→ Agent")
+                .on_hover_text("Send to Terminal / Agent")
+                .clicked()
+            {
+                outcome.send_to_agent = true;
+            }
+            right_offset += send_width + 6.0;
+        }
+    }
+
     // Markdown mode pill.
     if node.is_markdown() && lod == Lod::Two && header.width() > 170.0 {
         let button_width = (92.0 * zoom).clamp(58.0, 150.0);
         let button_rect = Rect::from_min_max(
             pos2(
-                header.right() - button_width - 6.0,
+                header.right() - button_width - right_offset,
                 header.top() + 2.0,
             ),
-            pos2(header.right() - 6.0, header.bottom() - 2.0),
+            pos2(header.right() - right_offset, header.bottom() - 2.0),
         );
         if button_rect.width() > 20.0 && button_rect.height() > 12.0 {
             let mut header_ui = ui.new_child(
@@ -319,8 +356,11 @@ pub fn show_card(
     {
         let button_width = (58.0 * zoom).clamp(42.0, 90.0);
         let button_rect = Rect::from_min_max(
-            pos2(header.right() - button_width - 6.0, header.top() + 2.0),
-            pos2(header.right() - 6.0, header.bottom() - 2.0),
+            pos2(
+                header.right() - button_width - right_offset,
+                header.top() + 2.0,
+            ),
+            pos2(header.right() - right_offset, header.bottom() - 2.0),
         );
         if button_rect.width() > 20.0 && button_rect.height() > 12.0 {
             let mut header_ui = ui.new_child(
@@ -338,6 +378,51 @@ pub fn show_card(
             {
                 outcome.terminal_restart = true;
             }
+            right_offset += button_width + 6.0;
+        }
+    }
+
+    // Terminal agent preset menu.
+    if node.is_terminal() && lod == Lod::Two && header.width() > 230.0 {
+        let menu_width = (126.0 * zoom).clamp(84.0, 190.0);
+        let menu_rect = Rect::from_min_max(
+            pos2(
+                header.right() - menu_width - right_offset,
+                header.top() + 2.0,
+            ),
+            pos2(header.right() - right_offset, header.bottom() - 2.0),
+        );
+        if menu_rect.width() > 40.0 && menu_rect.height() > 12.0 {
+            let command = node.lms_command().unwrap_or("");
+            let current = agents
+                .iter()
+                .find(|preset| preset.command == command)
+                .map(|preset| preset.name.as_str())
+                .unwrap_or("Custom");
+            let mut header_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("lms-terminal-preset", node.id.as_str()))
+                    .max_rect(menu_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            header_ui.set_clip_rect(menu_rect.intersect(canvas_rect));
+            apply_zoom(&mut header_ui, zoom * 0.82);
+            header_ui.menu_button(current, |ui| {
+                for preset in agents {
+                    if ui
+                        .selectable_label(preset.command == command, &preset.name)
+                        .on_hover_text(if preset.command.is_empty() {
+                            "Default shell"
+                        } else {
+                            preset.command.as_str()
+                        })
+                        .clicked()
+                    {
+                        outcome.terminal_preset = Some(preset.command.clone());
+                        ui.close();
+                    }
+                }
+            });
         }
     }
 

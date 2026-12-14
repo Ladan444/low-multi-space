@@ -4,12 +4,20 @@
 //! I/O and ANSI parsing run on dedicated threads; the UI consumes immutable
 //! [`TerminalSnapshot`] values only.
 
+mod agents;
+mod runner;
 mod terminal;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use thiserror::Error;
+
+pub use agents::AgentPreset;
+pub use runner::{
+    RunOutput, RunnerContext, RunnerControl, RunnerError, RunnerEvent, RunnerEventSink,
+    RunnerSpec, run_headless,
+};
 
 pub use terminal::{
     RgbColor, TerminalCell, TerminalEvent, TerminalEventSink, TerminalModel, TerminalPalette,

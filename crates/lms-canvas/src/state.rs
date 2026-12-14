@@ -8,7 +8,7 @@ use egui::{
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use egui_commonmark::CommonMarkCache;
-use lms_pty::TerminalSnapshot;
+use lms_pty::{AgentPreset, TerminalSnapshot};
 use lms_types::{
     CanvasFile, CanvasNode, LmsKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeId, NodeType, WorldPos,
     WorldRect,
@@ -57,6 +57,10 @@ pub enum CanvasRequest {
     RunnerStop {
         id: NodeId,
     },
+    SendToAgent {
+        source: NodeId,
+        text: String,
+    },
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -94,6 +98,7 @@ pub struct CanvasState {
     pub cache: CommonMarkCache,
     pub show_grid: bool,
     pub minimap_enabled: bool,
+    pub agents: Vec<AgentPreset>,
     pub dirty: bool,
     pub stats: CanvasStats,
     last_viewport: Rect,
@@ -122,6 +127,7 @@ impl CanvasState {
             cache: CommonMarkCache::default(),
             show_grid: true,
             minimap_enabled: true,
+            agents: AgentPreset::defaults(),
             dirty: false,
             stats: CanvasStats::default(),
             last_viewport: Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)),
@@ -190,15 +196,35 @@ impl CanvasState {
     }
 
     pub fn add_terminal_card(&mut self, at: WorldPos) -> NodeId {
+        self.add_terminal_card_with_command(at, "")
+    }
+
+    pub fn add_terminal_card_with_command(
+        &mut self,
+        at: WorldPos,
+        command: &str,
+    ) -> NodeId {
         let node = CanvasNode::new_terminal(
             NodeId::new_random(),
-            "",
+            command,
             at.x - 380.0,
             at.y - 240.0,
             760.0,
             480.0,
         );
         self.add_card(node, true)
+    }
+
+    pub fn focus_terminal(&mut self, id: &NodeId) {
+        if self.doc.node(id).is_some_and(|node| node.is_terminal()) {
+            self.terminal_focus = Some(id.clone());
+            self.selection.clear();
+            self.selection.insert(id.clone());
+        }
+    }
+
+    pub fn terminal_focus_id(&self) -> Option<NodeId> {
+        self.terminal_focus.clone()
     }
 
     pub fn add_runner_card(&mut self, at: WorldPos) -> NodeId {
@@ -289,6 +315,38 @@ impl CanvasState {
             runtime.runner.output = output;
             runtime.runner.exit = code;
             if !success {
+                runtime.runner.error = Some("команда завершилась с ошибкой".to_owned());
+            }
+        }
+    }
+
+    pub fn append_runner_output(&mut self, id: &NodeId, line: &str, _stderr: bool) {
+        const LIMIT: usize = 200_000;
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            if !runtime.runner.output.is_empty() {
+                runtime.runner.output.push('\n');
+            }
+            runtime.runner.output.push_str(line);
+            if runtime.runner.output.len() > LIMIT {
+                let cut = runtime.runner.output.len() - LIMIT;
+                let boundary = runtime
+                    .runner
+                    .output
+                    .char_indices()
+                    .find(|(index, _)| *index >= cut)
+                    .map(|(index, _)| index)
+                    .unwrap_or(cut);
+                runtime.runner.output.drain(..boundary);
+                runtime.runner.output.insert_str(0, "…\n");
+            }
+        }
+    }
+
+    pub fn finish_runner(&mut self, id: &NodeId, success: bool, code: Option<i32>) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.runner.running = false;
+            runtime.runner.exit = code;
+            if !success && runtime.runner.error.is_none() {
                 runtime.runner.error = Some("команда завершилась с ошибкой".to_owned());
             }
         }
@@ -570,6 +628,27 @@ impl CanvasState {
             .is_some_and(|p| self.node_at_screen(p, rect).is_some());
         let lod = Lod::from_zoom(self.camera.zoom());
 
+        if self.terminal_focus.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Escape))
+        {
+            self.terminal_focus = None;
+            ctx.request_repaint();
+        }
+        if primary_pressed {
+            if let Some(focus) = self.terminal_focus.clone() {
+                let inside = pointer.is_some_and(|position| {
+                    self.doc.node(&focus).is_some_and(|node| {
+                        self.camera
+                            .world_to_screen_rect(node.world_rect(), rect)
+                            .contains(position)
+                    })
+                });
+                if !inside {
+                    self.terminal_focus = None;
+                }
+            }
+        }
+
         // Zoom to cursor (wheel or pinch/ctrl-wheel).
         if over_canvas && !over_minimap && (!over_card || ctrl || lod != Lod::Two) {
             let anchor = pointer.unwrap_or_else(|| rect.center());
@@ -733,6 +812,7 @@ impl CanvasState {
                     selected,
                     highlighted,
                     terminal_focused.as_ref() == Some(&id),
+                    &self.agents,
                 )
             };
 
@@ -776,6 +856,25 @@ impl CanvasState {
                 if outcome.terminal_restart {
                     runtime.terminal.reset();
                     self.requests.push(CanvasRequest::TerminalClose { id: id.clone() });
+                }
+                if let Some(preset) = outcome.terminal_preset {
+                    self.doc.nodes[index].set_lms_command(preset);
+                    runtime.terminal.reset();
+                    self.requests.push(CanvasRequest::TerminalClose { id: id.clone() });
+                    changed_doc = true;
+                }
+                if outcome.send_to_agent {
+                    let text = if self.doc.nodes[index].is_markdown() {
+                        runtime.text.clone()
+                    } else {
+                        self.doc.nodes[index].text.clone().unwrap_or_default()
+                    };
+                    if !text.trim().is_empty() {
+                        self.requests.push(CanvasRequest::SendToAgent {
+                            source: id.clone(),
+                            text,
+                        });
+                    }
                 }
                 if outcome.terminal_scroll != 0 {
                     self.requests.push(CanvasRequest::TerminalScroll {
@@ -1115,7 +1214,7 @@ mod tests {
 
     #[test]
     fn terminal_and_runner_cards_render_and_request_pty() {
-        use lms_pty::TerminalSnapshot;
+        use lms_pty::{AgentPreset, TerminalSnapshot};
 
         let mut state = CanvasState::new();
         let world = WorldPos::new(0.0, 0.0);

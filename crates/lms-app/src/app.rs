@@ -28,6 +28,7 @@ pub struct LmsApp {
     fonts: FontReport,
     vault_root: Option<PathBuf>,
     requested_root: PathBuf,
+    default_agent: Option<String>,
     workspace_loaded: bool,
     pending_fit: bool,
     scratchpad_open: bool,
@@ -52,6 +53,7 @@ pub struct LmsApp {
 
     spotlight: SpotlightState,
     spotlight_cache: CommonMarkCache,
+    pending_terminal_input: Vec<(NodeId, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +254,7 @@ impl LmsApp {
             fonts: font_report,
             vault_root: None,
             requested_root,
+            default_agent: None,
             workspace_loaded: false,
             pending_fit: false,
             scratchpad_open: false,
@@ -274,6 +277,7 @@ impl LmsApp {
             vault_selected: None,
             spotlight: SpotlightState::default(),
             spotlight_cache: CommonMarkCache::default(),
+            pending_terminal_input: Vec::new(),
         }
     }
 
@@ -286,7 +290,17 @@ impl LmsApp {
                     notes,
                     scratchpad,
                     warnings,
-                } => self.apply_workspace(root, canvas, notes, scratchpad, warnings),
+                    agents,
+                    default_agent,
+                } => self.apply_workspace(
+                    root,
+                    canvas,
+                    notes,
+                    scratchpad,
+                    warnings,
+                    agents,
+                    default_agent,
+                ),
                 CoreEvent::NotesLoaded { notes } => {
                     for note in notes {
                         self.state.apply_note_text(&note.rel_path, &note.content);
@@ -318,6 +332,15 @@ impl LmsApp {
                 }
                 CoreEvent::TerminalSnapshot { id, snapshot } => {
                     self.state.set_terminal_snapshot(&id, snapshot);
+                    if let Some(index) = self
+                        .pending_terminal_input
+                        .iter()
+                        .position(|(pending, _)| pending == &id)
+                    {
+                        let (_, bytes) = self.pending_terminal_input.remove(index);
+                        self.core
+                            .send(CoreRequest::TerminalInput { id, bytes });
+                    }
                 }
                 CoreEvent::TerminalExited { id, code } => {
                     self.state.set_terminal_exited(&id, code);
@@ -328,17 +351,26 @@ impl LmsApp {
                 }
                 CoreEvent::TerminalError { id, message } => {
                     log::warn!("terminal: {message}");
+                    self.pending_terminal_input
+                        .retain(|(pending, _)| pending != &id);
                     self.state.set_terminal_error(&id, message.clone());
                     self.error = Some(format!("terminal: {message}"));
                 }
-                CoreEvent::RunnerFinished {
-                    id,
-                    output,
-                    success,
-                    code,
-                } => {
-                    self.state
-                        .set_runner_finished(&id, output, success, code);
+                CoreEvent::RunnerStarted { id, pid } => {
+                    self.state.set_runner_started(&id);
+                    self.status = match pid {
+                        Some(pid) => format!("runner · pid {pid}"),
+                        None => "runner запущен".to_owned(),
+                    };
+                }
+                CoreEvent::RunnerStdout { id, line } => {
+                    self.state.append_runner_output(&id, &line, false);
+                }
+                CoreEvent::RunnerStderr { id, line } => {
+                    self.state.append_runner_output(&id, &line, true);
+                }
+                CoreEvent::RunnerFinished { id, success, code } => {
+                    self.state.finish_runner(&id, success, code);
                     self.status = format!("runner: {}", if success { "ok" } else { "ошибка" });
                 }
                 CoreEvent::RunnerError { id, message } => {
@@ -452,9 +484,14 @@ impl LmsApp {
         notes: Vec<NotePayload>,
         scratchpad: Option<String>,
         warnings: Vec<String>,
-    ) {        if !warnings.is_empty() {
+        agents: Vec<lms_pty::AgentPreset>,
+        default_agent: Option<String>,
+    ) {
+        if !warnings.is_empty() {
             self.error = Some(warnings.join(" · "));
         }
+        self.state.agents = agents;
+        self.default_agent = default_agent;
         self.vault_root = Some(root.clone());
         self.workspace_loaded = true;
 
@@ -1017,17 +1054,71 @@ impl LmsApp {
                         continue;
                     };
                     self.state.set_runner_started(&id);
-                    self.core.send(CoreRequest::RunHeadless {
-                        id,
-                        command,
-                        cwd: root,
-                    });
+                    let context_file = root.join(".lms").join("scratchpad.md");
+                    let context = lms_pty::RunnerContext::new(root.clone(), root.clone())
+                        .with_context_file(context_file);
+                    let spec = lms_pty::RunnerSpec::shell(command)
+                        .cwd(root)
+                        .timeout(std::time::Duration::from_secs(300))
+                        .with_lms_context(&context);
+                    self.core
+                        .send(CoreRequest::RunHeadless { id, spec });
                 }
                 CanvasRequest::RunnerStop { id } => {
                     self.core.send(CoreRequest::CancelHeadless { id });
                 }
+                CanvasRequest::SendToAgent { source, text } => {
+                    self.send_to_agent(&source, &text);
+                }
             }
         }
+    }
+
+    fn send_to_agent(&mut self, source: &NodeId, text: &str) {
+        let mut payload: String = text.chars().take(65_536).collect();
+        payload = payload.replace("\r\n", "\r").replace('\n', "\r");
+        if !payload.ends_with('\r') {
+            payload.push('\r');
+        }
+        let bytes = payload.into_bytes();
+
+        if let Some(terminal) = self.state.terminal_focus_id() {
+            self.core
+                .send(CoreRequest::TerminalInput { id: terminal, bytes });
+            self.status = format!("Send to Terminal · {source}");
+            return;
+        }
+
+        let preset = self
+            .default_agent
+            .as_deref()
+            .and_then(|name| {
+                self.state
+                    .agents
+                    .iter()
+                    .find(|preset| preset.name.eq_ignore_ascii_case(name))
+                    .cloned()
+            })
+            .or_else(|| {
+                self.state
+                    .agents
+                    .iter()
+                    .find(|preset| {
+                        !preset.command.trim().is_empty()
+                            && preset.name != "Default Shell"
+                            && preset.name != "Custom Command"
+                    })
+                    .cloned()
+            })
+            .unwrap_or_else(|| lms_pty::AgentPreset::new("Default Shell", ""));
+
+        let center = self.state.viewport_center_world();
+        let terminal = self
+            .state
+            .add_terminal_card_with_command(center, &preset.command);
+        self.state.focus_terminal(&terminal);
+        self.pending_terminal_input.push((terminal, bytes));
+        self.status = format!("Send to Agent · {} · {source}", preset.name);
     }
 
     fn autosave(&mut self, ctx: &egui::Context) {
@@ -2201,6 +2292,7 @@ mod tests {
             fonts: FontReport::default(),
             vault_root: Some(PathBuf::from(".")),
             requested_root: PathBuf::from("."),
+            default_agent: None,
             workspace_loaded: true,
             pending_fit: false,
             scratchpad_open: false,
@@ -2223,6 +2315,7 @@ mod tests {
             vault_selected: None,
             spotlight,
             spotlight_cache: CommonMarkCache::default(),
+            pending_terminal_input: Vec::new(),
         }
     }
 

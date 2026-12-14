@@ -267,6 +267,10 @@ pub enum TerminalEvent {
     Error(String),
 }
 
+/// Sink invoked from the PTY reader thread (and the child-wait thread).
+///
+/// The app bridge must call `egui::Context::request_repaint()` from it; the
+/// render thread only paints the last snapshot.
 pub type TerminalEventSink = Arc<dyn Fn(TerminalEvent) + Send + Sync>;
 
 /// PTY process specification.
