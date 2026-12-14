@@ -477,13 +477,19 @@ mod tests {
 
     #[tokio::test]
     async fn lms_context_env_is_injected() {
-        let context = RunnerContext::new("C:/vault", "C:/vault/active");
-        let spec = shell_command("echo %LMS_VAULT_ROOT% %LMS_ACTIVE_DIR%")
+        let context = RunnerContext::new("C:/vault", "C:/vault/active")
+            .with_context_file("C:/vault/context.md");
+        let spec = shell_command("echo %LMS_VAULT_ROOT% %LMS_ACTIVE_DIR% %LMS_CONTEXT_FILE%")
             .with_lms_context(&context);
         let (sink, _) = collector();
         let output = run_headless(spec, RunnerControl::new(), sink)
             .await
             .expect("run");
         assert!(output.stdout.contains("vault"), "{:?}", output.stdout);
+        assert!(
+            output.stdout.contains("context.md"),
+            "{:?}",
+            output.stdout
+        );
     }
 }
