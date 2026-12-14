@@ -12,7 +12,8 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, Ui, Vec2, WidgetText,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use lms_canvas::{CanvasState, Palette, minimap};
+use lms_canvas::{CanvasRequest, CanvasState, Palette, minimap};
+use lms_pty::TerminalSpec;
 use lms_types::{CanvasFile, CanvasNode, NodeId, WorldRect};
 use lms_vault::{IndexEntry, SearchHit, Vault, VaultWatcher, WatcherSignal};
 
@@ -90,6 +91,8 @@ impl SpotlightTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpotlightCommand {
     NewCard,
+    NewTerminal,
+    NewRunner,
     FitCanvas,
     Scratchpad,
     VaultTree,
@@ -98,11 +101,21 @@ enum SpotlightCommand {
 }
 
 impl SpotlightCommand {
-    const ALL: [(Self, &'static str, &'static str); 6] = [
+    const ALL: [(Self, &'static str, &'static str); 8] = [
         (
             Self::NewCard,
             "Новая карточка",
             "Создать текстовую карточку в центре холста",
+        ),
+        (
+            Self::NewTerminal,
+            "Новый терминал",
+            "Интерактивная PTY/ConPTY-карточка",
+        ),
+        (
+            Self::NewRunner,
+            "Новый runner",
+            "Headless-команда с выводом и Zero-MCP bus",
         ),
         (
             Self::FitCanvas,
@@ -295,6 +308,46 @@ impl LmsApp {
                     self.scratch_saving = false;
                     self.scratch_saved_at = Some(Instant::now());
                     self.status = format!("Scratchpad · автосохранение ({bytes} Б)");
+                }
+                CoreEvent::TerminalSpawned { id, pid } => {
+                    self.state.set_terminal_spawned(&id, pid);
+                    self.status = match pid {
+                        Some(pid) => format!("PTY запущен · pid {pid}"),
+                        None => "PTY запущен".to_owned(),
+                    };
+                }
+                CoreEvent::TerminalSnapshot { id, snapshot } => {
+                    self.state.set_terminal_snapshot(&id, snapshot);
+                }
+                CoreEvent::TerminalExited { id, code } => {
+                    self.state.set_terminal_exited(&id, code);
+                    self.status = match code {
+                        Some(code) => format!("PTY завершён · код {code}"),
+                        None => "PTY завершён".to_owned(),
+                    };
+                }
+                CoreEvent::TerminalError { id, message } => {
+                    log::warn!("terminal: {message}");
+                    self.state.set_terminal_error(&id, message.clone());
+                    self.error = Some(format!("terminal: {message}"));
+                }
+                CoreEvent::RunnerFinished {
+                    id,
+                    output,
+                    success,
+                    code,
+                } => {
+                    self.state
+                        .set_runner_finished(&id, output, success, code);
+                    self.status = format!("runner: {}", if success { "ok" } else { "ошибка" });
+                }
+                CoreEvent::RunnerError { id, message } => {
+                    self.state.set_runner_error(&id, message.clone());
+                    self.error = Some(format!("runner: {message}"));
+                }
+                CoreEvent::RunnerCancelled { id } => {
+                    self.state.set_runner_cancelled(&id);
+                    self.status = "runner остановлен".to_owned();
                 }
                 CoreEvent::SearchResults {
                     ticket,
@@ -527,6 +580,7 @@ impl LmsApp {
             }
         }
         let slash = !ctx.egui_wants_keyboard_input()
+            && !self.state.terminal_focused()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash));
         if slash {
             self.open_spotlight();
@@ -800,6 +854,12 @@ impl LmsApp {
             SpotlightCommand::NewCard => {
                 self.state.add_text_card_centered();
             }
+            SpotlightCommand::NewTerminal => {
+                self.state.add_terminal_centered();
+            }
+            SpotlightCommand::NewRunner => {
+                self.state.add_runner_centered();
+            }
             SpotlightCommand::FitCanvas => self.state.fit_camera(),
             SpotlightCommand::Scratchpad => {
                 self.scratchpad_open = true;
@@ -916,6 +976,60 @@ impl LmsApp {
         self.send_scratchpad();
     }
 
+    fn dispatch_canvas_requests(&mut self) {
+        let requests = self.state.take_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let root = self.vault_root.clone();
+        for request in requests {
+            match request {
+                CanvasRequest::TerminalSpawn {
+                    id,
+                    command,
+                    cols,
+                    rows,
+                } => {
+                    let spec = terminal_spec(&command, cols, rows, root.clone());
+                    self.core
+                        .send(CoreRequest::SpawnTerminal { id, spec });
+                }
+                CanvasRequest::TerminalInput { id, bytes } => {
+                    self.core.send(CoreRequest::TerminalInput { id, bytes });
+                }
+                CanvasRequest::TerminalResize { id, cols, rows } => {
+                    self.core
+                        .send(CoreRequest::TerminalResize { id, cols, rows });
+                }
+                CanvasRequest::TerminalScroll { id, delta } => {
+                    self.core
+                        .send(CoreRequest::TerminalScroll { id, delta });
+                }
+                CanvasRequest::TerminalClose { id } => {
+                    self.core.send(CoreRequest::TerminalClose { id });
+                }
+                CanvasRequest::RunnerRun { id, command } => {
+                    let Some(root) = root.clone() else {
+                        self.state.set_runner_error(
+                            &id,
+                            "vault не открыт: нет рабочей директории",
+                        );
+                        continue;
+                    };
+                    self.state.set_runner_started(&id);
+                    self.core.send(CoreRequest::RunHeadless {
+                        id,
+                        command,
+                        cwd: root,
+                    });
+                }
+                CanvasRequest::RunnerStop { id } => {
+                    self.core.send(CoreRequest::CancelHeadless { id });
+                }
+            }
+        }
+    }
+
     fn autosave(&mut self, ctx: &egui::Context) {
         if self.state.dirty {
             let since = *self.doc_dirty_since.get_or_insert_with(Instant::now);
@@ -1008,6 +1122,20 @@ impl LmsApp {
                     .clicked()
                 {
                     self.state.add_text_card_centered();
+                }
+                if ui
+                    .button("+ Терминал")
+                    .on_hover_text("Интерактивная PTY-карточка (ConPTY)")
+                    .clicked()
+                {
+                    self.state.add_terminal_centered();
+                }
+                if ui
+                    .button("+ Runner")
+                    .on_hover_text("Headless-команда с выводом")
+                    .clicked()
+                {
+                    self.state.add_runner_centered();
                 }
                 ui.label(
                     RichText::new(format!("{:.0}%", self.state.camera.zoom() * 100.0))
@@ -1682,6 +1810,7 @@ impl eframe::App for LmsApp {
             ctx.request_repaint();
         }
 
+        self.dispatch_canvas_requests();
         self.take_save_shortcut(&ctx);
         self.tick_spotlight_search(&ctx);
         self.show_spotlight(&ctx);
@@ -1884,6 +2013,27 @@ fn draw_radar(
     );
 }
 
+fn terminal_spec(
+    command: &str,
+    cols: u16,
+    rows: u16,
+    cwd: Option<PathBuf>,
+) -> TerminalSpec {
+    let trimmed = command.trim();
+    let mut spec = if trimmed.is_empty() {
+        TerminalSpec::shell(cols, rows)
+    } else {
+        let mut parts = trimmed.split_whitespace();
+        let program = parts.next().unwrap_or_default();
+        debug_assert!(!program.is_empty());
+        TerminalSpec::command(program, parts.map(str::to_owned).collect(), cols, rows)
+    };
+    if let Some(cwd) = cwd {
+        spec = spec.with_cwd(cwd);
+    }
+    spec
+}
+
 fn resolve_vault_root() -> PathBuf {
     if let Ok(value) = std::env::var("LMS_VAULT") {
         if !value.trim().is_empty() {
@@ -1974,6 +2124,7 @@ fn slugify(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lms_pty::TerminalSnapshot;
     use lms_types::NodeType;
 
     fn test_app(ctx: &egui::Context) -> LmsApp {
@@ -1995,8 +2146,28 @@ mod tests {
             420.0,
             340.0,
         ));
+        doc.nodes.push(CanvasNode::new_terminal(
+            NodeId::new("terminal-test").expect("id"),
+            "",
+            480.0,
+            -240.0,
+            620.0,
+            400.0,
+        ));
+        doc.nodes.push(CanvasNode::new_runner(
+            NodeId::new("runner-test").expect("id"),
+            "cargo test",
+            480.0,
+            200.0,
+            620.0,
+            360.0,
+        ));
         state.set_doc(doc);
         state.apply_note_text("План_MVP.md", "# План MVP\n\n- Canvas\n- Spotlight");
+        state.set_terminal_snapshot(
+            &NodeId::new("terminal-test").expect("id"),
+            TerminalSnapshot::empty(80, 24),
+        );
 
         let hits = vec![SearchHit {
             rel_path: "План_MVP.md".to_owned(),
@@ -2059,7 +2230,7 @@ mod tests {
     fn spotlight_renders_every_tab_without_panicking() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
-        assert_eq!(app.state.doc.nodes.len(), 2);
+        assert_eq!(app.state.doc.nodes.len(), 4);
         assert_eq!(app.state.doc.nodes[0].node_type, NodeType::Text);
 
         for tab in SpotlightTab::ORDER {

@@ -9,6 +9,7 @@ license.workspace = true
 lms-types = { workspace = true }
 egui = { workspace = true }
 egui_commonmark = { workspace = true }
+lms-pty = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

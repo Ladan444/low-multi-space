@@ -61,6 +61,16 @@ impl RunSpec {
         self.timeout = timeout;
         self
     }
+
+    /// Run a raw shell command line (`cmd /C` on Windows, `sh -c` elsewhere).
+    pub fn shell(command: impl Into<String>) -> Self {
+        let command = command.into();
+        if cfg!(windows) {
+            Self::new("cmd").args(["/C", command.as_str()])
+        } else {
+            Self::new("sh").args(["-c", command.as_str()])
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

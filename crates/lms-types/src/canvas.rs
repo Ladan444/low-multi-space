@@ -39,6 +39,8 @@ pub enum NodeType {
 pub enum LmsKind {
     Scratchpad,
     Markdown,
+    Terminal,
+    Runner,
 }
 
 /// Edge anchor sides.
@@ -224,6 +226,43 @@ impl CanvasNode {
         node
     }
 
+    /// Interactive PTY terminal card (`lmsKind: terminal`).
+    ///
+    /// The command line lives in the canvas `extra` map under `lmsCommand`, so
+    /// the file remains a valid Obsidian JSON Canvas.
+    pub fn new_terminal(
+        id: NodeId,
+        command: impl Into<String>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Self {
+        let mut node = Self::base(id, NodeType::Text, x, y, width, height);
+        node.lms_kind = Some(LmsKind::Terminal);
+        node.text = Some(String::new());
+        node.extra
+            .insert("lmsCommand".to_owned(), Value::String(command.into()));
+        node
+    }
+
+    /// Headless command runner card (`lmsKind: runner`).
+    pub fn new_runner(
+        id: NodeId,
+        command: impl Into<String>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Self {
+        let mut node = Self::base(id, NodeType::Text, x, y, width, height);
+        node.lms_kind = Some(LmsKind::Runner);
+        node.text = Some(String::new());
+        node.extra
+            .insert("lmsCommand".to_owned(), Value::String(command.into()));
+        node
+    }
+
     pub fn new_group(
         id: NodeId,
         label: impl Into<String>,
@@ -254,10 +293,44 @@ impl CanvasNode {
         self.lms_kind == Some(LmsKind::Scratchpad)
     }
 
+    pub fn is_terminal(&self) -> bool {
+        self.lms_kind == Some(LmsKind::Terminal)
+    }
+
+    pub fn is_runner(&self) -> bool {
+        self.lms_kind == Some(LmsKind::Runner)
+    }
+
+    /// Command line stored on terminal/runner cards.
+    pub fn lms_command(&self) -> Option<&str> {
+        self.extra.get("lmsCommand").and_then(Value::as_str)
+    }
+
+    pub fn set_lms_command(&mut self, command: impl Into<String>) {
+        self.extra
+            .insert("lmsCommand".to_owned(), Value::String(command.into()));
+    }
+
     /// Human readable card title, derived from the node payload.
     pub fn title(&self) -> String {
         if self.is_scratchpad() {
             return "Scratchpad".to_owned();
+        }
+        if self.is_terminal() {
+            return self
+                .lms_command()
+                .and_then(|command| command.split_whitespace().next())
+                .map(|program| {
+                    Path::new(program)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| program.to_owned())
+                })
+                .filter(|program| !program.is_empty())
+                .unwrap_or_else(|| "Terminal".to_owned());
+        }
+        if self.is_runner() {
+            return "Runner".to_owned();
         }
         match self.node_type {
             NodeType::File => self
@@ -683,6 +756,39 @@ mod tests {
         assert_eq!(bounds.min.x, 0.0);
         assert_eq!(bounds.max.x, 300.0);
         assert_eq!(bounds.max.y, 150.0);
+    }
+
+    #[test]
+    fn terminal_and_runner_nodes_are_valid_json_canvas() {
+        let mut doc = CanvasFile::default();
+        let terminal = CanvasNode::new_terminal(
+            NodeId::new("term").expect("id"),
+            "",
+            0.0,
+            0.0,
+            600.0,
+            400.0,
+        );
+        let runner = CanvasNode::new_runner(
+            NodeId::new("runner").expect("id"),
+            "cargo test",
+            700.0,
+            0.0,
+            600.0,
+            400.0,
+        );
+        assert!(terminal.is_terminal());
+        assert!(runner.is_runner());
+        assert_eq!(runner.title(), "Runner");
+        assert_eq!(runner.lms_command(), Some("cargo test"));
+        doc.nodes.push(terminal);
+        doc.nodes.push(runner);
+        assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+        let json = serde_json::to_string(&doc).expect("serialize");
+        assert!(json.contains("\"lmsKind\":\"terminal\""));
+        assert!(json.contains("\"lmsKind\":\"runner\""));
+        let back: CanvasFile = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(doc, back);
     }
 
     #[test]

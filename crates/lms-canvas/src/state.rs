@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use egui::{
-    Align2, Color32, CursorIcon, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
+    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use egui_commonmark::CommonMarkCache;
+use lms_pty::TerminalSnapshot;
 use lms_types::{
     CanvasFile, CanvasNode, LmsKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeId, NodeType, WorldPos,
     WorldRect,
@@ -23,6 +24,40 @@ use crate::palette::Palette;
 const HEADER_WORLD: f32 = 30.0;
 const AUTOSAVE_HINT: &str =
     "ЛКМ — панорама · Shift+ЛКМ — рамка · Колесо — зум к курсору · 2×ЛКМ — карточка · Alt+S — блокнот";
+
+/// Requests produced by terminal/runner cards; consumed by the app core.
+#[derive(Debug, Clone)]
+pub enum CanvasRequest {
+    TerminalSpawn {
+        id: NodeId,
+        command: String,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalInput {
+        id: NodeId,
+        bytes: Vec<u8>,
+    },
+    TerminalResize {
+        id: NodeId,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalScroll {
+        id: NodeId,
+        delta: i32,
+    },
+    TerminalClose {
+        id: NodeId,
+    },
+    RunnerRun {
+        id: NodeId,
+        command: String,
+    },
+    RunnerStop {
+        id: NodeId,
+    },
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CanvasStats {
@@ -66,6 +101,8 @@ pub struct CanvasState {
     marquee_current: Option<WorldPos>,
     highlight: Option<Highlight>,
     fps_smoothed: f32,
+    terminal_focus: Option<NodeId>,
+    requests: Vec<CanvasRequest>,
 }
 
 impl Default for CanvasState {
@@ -92,6 +129,8 @@ impl CanvasState {
             marquee_current: None,
             highlight: None,
             fps_smoothed: 0.0,
+            terminal_focus: None,
+            requests: Vec::new(),
         }
     }
 
@@ -108,6 +147,8 @@ impl CanvasState {
         self.selection.clear();
         self.bg_drag = None;
         self.marquee_current = None;
+        self.terminal_focus = None;
+        self.requests.clear();
         self.dirty = false;
     }
 
@@ -148,11 +189,122 @@ impl CanvasState {
         self.add_card(node, true)
     }
 
+    pub fn add_terminal_card(&mut self, at: WorldPos) -> NodeId {
+        let node = CanvasNode::new_terminal(
+            NodeId::new_random(),
+            "",
+            at.x - 380.0,
+            at.y - 240.0,
+            760.0,
+            480.0,
+        );
+        self.add_card(node, true)
+    }
+
+    pub fn add_runner_card(&mut self, at: WorldPos) -> NodeId {
+        let node = CanvasNode::new_runner(
+            NodeId::new_random(),
+            "cargo test",
+            at.x - 320.0,
+            at.y - 220.0,
+            640.0,
+            440.0,
+        );
+        self.add_card(node, true)
+    }
+
     pub fn add_text_card_centered(&mut self) -> NodeId {
         let center = self
             .camera
             .screen_to_world(self.last_viewport.center(), self.last_viewport);
         self.add_text_card_at(center)
+    }
+
+    pub fn add_terminal_centered(&mut self) -> NodeId {
+        let center = self.viewport_center_world();
+        self.add_terminal_card(center)
+    }
+
+    pub fn add_runner_centered(&mut self) -> NodeId {
+        let center = self.viewport_center_world();
+        self.add_runner_card(center)
+    }
+
+    pub fn take_requests(&mut self) -> Vec<CanvasRequest> {
+        std::mem::take(&mut self.requests)
+    }
+
+    pub fn terminal_focused(&self) -> bool {
+        self.terminal_focus.is_some()
+    }
+
+    pub fn set_terminal_snapshot(&mut self, id: &NodeId, snapshot: TerminalSnapshot) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.terminal.snapshot = Some(snapshot);
+            runtime.terminal.exited = None;
+            runtime.terminal.error = None;
+            runtime.terminal.spawn_requested = true;
+            runtime.terminal.pid = runtime.terminal.pid.take();
+        }
+    }
+
+    pub fn set_terminal_exited(&mut self, id: &NodeId, code: Option<u32>) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.terminal.exited = Some(code);
+        }
+    }
+
+    pub fn set_terminal_spawned(&mut self, id: &NodeId, pid: Option<u32>) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.terminal.pid = pid;
+            runtime.terminal.spawn_requested = true;
+        }
+    }
+
+    pub fn set_terminal_error(&mut self, id: &NodeId, message: impl Into<String>) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.terminal.error = Some(message.into());
+            runtime.terminal.exited = None;
+        }
+    }
+
+    pub fn set_runner_started(&mut self, id: &NodeId) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.runner.running = true;
+            runtime.runner.output.clear();
+            runtime.runner.exit = None;
+            runtime.runner.error = None;
+        }
+    }
+
+    pub fn set_runner_finished(
+        &mut self,
+        id: &NodeId,
+        output: String,
+        success: bool,
+        code: Option<i32>,
+    ) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.runner.running = false;
+            runtime.runner.output = output;
+            runtime.runner.exit = code;
+            if !success {
+                runtime.runner.error = Some("команда завершилась с ошибкой".to_owned());
+            }
+        }
+    }
+
+    pub fn set_runner_error(&mut self, id: &NodeId, message: impl Into<String>) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.runner.running = false;
+            runtime.runner.error = Some(message.into());
+        }
+    }
+
+    pub fn set_runner_cancelled(&mut self, id: &NodeId) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.runner.running = false;
+        }
     }
 
     /// Return the scratchpad node, creating it next to existing content.
@@ -224,6 +376,16 @@ impl CanvasState {
         }
         let ids: Vec<NodeId> = self.selection.iter().cloned().collect();
         for id in &ids {
+            if let Some(node) = self.doc.node(id) {
+                if node.is_terminal() {
+                    self.requests.push(CanvasRequest::TerminalClose { id: id.clone() });
+                } else if node.is_runner() {
+                    self.requests.push(CanvasRequest::RunnerStop { id: id.clone() });
+                }
+            }
+            if self.terminal_focus.as_ref() == Some(id) {
+                self.terminal_focus = None;
+            }
             self.doc.remove_node(id);
             self.runtime.remove(id);
         }
@@ -341,6 +503,9 @@ impl CanvasState {
     }
 
     fn apply_card_selection(&mut self, id: &NodeId, shift: bool) {
+        if self.terminal_focus.as_ref() != Some(id) {
+            self.terminal_focus = None;
+        }
         if shift {
             if !self.selection.remove(id) {
                 self.selection.insert(id.clone());
@@ -388,7 +553,8 @@ impl CanvasState {
         let primary_pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
         let double_clicked = ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary));
         let middle_down = ctx.input(|i| i.pointer.middle_down());
-        let space_down = ctx.input(|i| i.key_down(Key::Space));
+        let space_down =
+            ctx.input(|i| i.key_down(Key::Space)) && self.terminal_focus.is_none();
         let shift = ctx.input(|i| i.modifiers.shift);
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         let pointer_delta = ctx.input(|i| i.pointer.delta());
@@ -446,6 +612,7 @@ impl CanvasState {
                     self.marquee_current = Some(self.camera.screen_to_world(p, rect));
                 } else {
                     self.selection.clear();
+                    self.terminal_focus = None;
                     self.bg_drag = Some(BgDrag::Pan);
                 }
             }
@@ -494,7 +661,7 @@ impl CanvasState {
         }
 
         // Keyboard shortcuts that belong to the canvas.
-        if !ctx.egui_wants_keyboard_input() {
+        if self.terminal_focus.is_none() && !ctx.egui_wants_keyboard_input() {
             if ctx.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::Delete)
                     || i.consume_key(Modifiers::NONE, Key::Backspace)
@@ -505,7 +672,9 @@ impl CanvasState {
                 self.select_all();
             }
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if self.terminal_focus.is_none()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
             self.selection.clear();
             self.bg_drag = None;
             self.marquee_current = None;
@@ -533,6 +702,8 @@ impl CanvasState {
         let mut selection_action: Option<(NodeId, bool)> = None;
         let mut moves: Vec<(NodeId, f32, f32)> = Vec::new();
         let mut resizes: Vec<(NodeId, f32, f32)> = Vec::new();
+        let mut runner_command_update: Option<(NodeId, String)> = None;
+        let terminal_focused = self.terminal_focus.clone();
 
         for index in order.iter().copied() {
             let id = self.doc.nodes[index].id.clone();
@@ -561,8 +732,89 @@ impl CanvasState {
                     lod,
                     selected,
                     highlighted,
+                    terminal_focused.as_ref() == Some(&id),
                 )
             };
+
+            // Terminal/runner state produced by the card.
+            {
+                let is_terminal = self.doc.nodes[index].is_terminal();
+                let command = self.doc.nodes[index].lms_command().unwrap_or("").to_owned();
+                let Some(runtime) = self.runtime.get_mut(&id) else {
+                    continue;
+                };
+                if let Some((cols, rows)) = outcome.terminal_grid {
+                    if runtime.terminal.requested_cols != cols
+                        || runtime.terminal.requested_rows != rows
+                    {
+                        runtime.terminal.requested_cols = cols;
+                        runtime.terminal.requested_rows = rows;
+                        if runtime.terminal.spawn_requested
+                            && runtime
+                                .terminal
+                                .last_resize
+                                .is_none_or(|resize| resize.elapsed().as_millis() >= 150)
+                        {
+                            runtime.terminal.last_resize = Some(std::time::Instant::now());
+                            self.requests.push(CanvasRequest::TerminalResize {
+                                id: id.clone(),
+                                cols,
+                                rows,
+                            });
+                        } else if runtime.terminal.spawn_requested {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(
+                                160,
+                            ));
+                        }
+                    }
+                }
+                if outcome.terminal_clicked {
+                    ui.ctx().memory_mut(|memory| memory.stop_text_input());
+                    self.terminal_focus = Some(id.clone());
+                    selection_action = Some((id.clone(), shift));
+                }
+                if outcome.terminal_restart {
+                    runtime.terminal.reset();
+                    self.requests.push(CanvasRequest::TerminalClose { id: id.clone() });
+                }
+                if outcome.terminal_scroll != 0 {
+                    self.requests.push(CanvasRequest::TerminalScroll {
+                        id: id.clone(),
+                        delta: outcome.terminal_scroll,
+                    });
+                }
+                if is_terminal
+                    && lod == Lod::Two
+                    && !runtime.terminal.spawn_requested
+                    && runtime.terminal.error.is_none()
+                    && runtime.terminal.exited.is_none()
+                {
+                    runtime.terminal.spawn_requested = true;
+                    self.requests.push(CanvasRequest::TerminalSpawn {
+                        id: id.clone(),
+                        command,
+                        cols: runtime.terminal.requested_cols,
+                        rows: runtime.terminal.requested_rows,
+                    });
+                }
+                if outcome.runner_run {
+                    runtime.runner.running = true;
+                    runtime.runner.output.clear();
+                    runtime.runner.exit = None;
+                    runtime.runner.error = None;
+                    self.requests.push(CanvasRequest::RunnerRun {
+                        id: id.clone(),
+                        command: runtime.runner.command.clone(),
+                    });
+                }
+                if outcome.runner_stop {
+                    runtime.runner.running = false;
+                    self.requests.push(CanvasRequest::RunnerStop { id: id.clone() });
+                }
+                if outcome.runner_command_changed {
+                    runner_command_update = Some((id.clone(), runtime.runner.command.clone()));
+                }
+            }
 
             if outcome.drag_delta != Vec2::ZERO {
                 let dx = outcome.drag_delta.x / zoom;
@@ -607,8 +859,31 @@ impl CanvasState {
         if let Some((id, shift)) = selection_action {
             self.apply_card_selection(&id, shift);
         }
+        if let Some((id, command)) = runner_command_update {
+            if let Some(node) = self.doc.node_mut(&id) {
+                node.set_lms_command(command);
+            }
+            changed_doc = true;
+        }
         if changed_doc {
             self.dirty = true;
+        }
+
+        // Terminal keyboard input is captured only while the card is focused
+        // and fully interactive.
+        if let Some(focus) = self.terminal_focus.clone() {
+            if lod != Lod::Two || self.doc.node(&focus).is_none() {
+                self.terminal_focus = None;
+            } else {
+                let bytes = collect_terminal_input(&ctx);
+                if !bytes.is_empty() {
+                    self.requests.push(CanvasRequest::TerminalInput {
+                        id: focus,
+                        bytes,
+                    });
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
         }
 
         // Marquee overlay.
@@ -713,6 +988,73 @@ impl CanvasState {
     }
 }
 
+fn collect_terminal_input(ctx: &egui::Context) -> Vec<u8> {
+    let mut out = Vec::new();
+    ctx.input(|input| {
+        for event in &input.events {
+            match event {
+                Event::Text(text) => out.extend_from_slice(text.as_bytes()),
+                Event::Paste(text) => {
+                    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                    out.extend_from_slice(normalized.as_bytes());
+                }
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if modifiers.ctrl && !modifiers.alt {
+                        if matches!(key, Key::Space) {
+                            out.push(0);
+                            continue;
+                        }
+                        if matches!(key, Key::OpenBracket) {
+                            out.push(0x1b);
+                            continue;
+                        }
+                        if matches!(key, Key::V) {
+                            // Ctrl+V is delivered as Event::Paste by the
+                            // integration; do not also send SYN.
+                            continue;
+                        }
+                        let name = key.name();
+                        if let Some(ch) = name.chars().next() {
+                            if ch.is_ascii_alphabetic() {
+                                out.push((ch.to_ascii_uppercase() as u8) & 0x1f);
+                                continue;
+                            }
+                        }
+                    }
+                    let sequence: Option<&[u8]> = match key {
+                        Key::Enter => Some(b"\r"),
+                        Key::Backspace => Some(&[0x7f]),
+                        Key::Tab if modifiers.shift => Some(b"\x1b[Z"),
+                        Key::Tab => Some(b"\t"),
+                        Key::Escape => Some(&[0x1b]),
+                        Key::ArrowUp => Some(b"\x1b[A"),
+                        Key::ArrowDown => Some(b"\x1b[B"),
+                        Key::ArrowRight => Some(b"\x1b[C"),
+                        Key::ArrowLeft => Some(b"\x1b[D"),
+                        Key::Home => Some(b"\x1b[H"),
+                        Key::End => Some(b"\x1b[F"),
+                        Key::PageUp => Some(b"\x1b[5~"),
+                        Key::PageDown => Some(b"\x1b[6~"),
+                        Key::Insert => Some(b"\x1b[2~"),
+                        Key::Delete => Some(b"\x1b[3~"),
+                        _ => None,
+                    };
+                    if let Some(sequence) = sequence {
+                        out.extend_from_slice(sequence);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,6 +1111,88 @@ mod tests {
             assert!((stats.zoom - zoom).abs() < 1e-3);
         }
         assert!(!state.dirty, "plain rendering must not dirty the document");
+    }
+
+    #[test]
+    fn terminal_and_runner_cards_render_and_request_pty() {
+        use lms_pty::TerminalSnapshot;
+
+        let mut state = CanvasState::new();
+        let world = WorldPos::new(0.0, 0.0);
+        let terminal = state.add_terminal_card(world);
+        let runner = state.add_runner_card(world);
+        state.camera.set_zoom_immediate(1.2);
+
+        let mut stats = CanvasStats::default();
+        egui::__run_test_ui(|ui| {
+            stats = state.ui(ui);
+        });
+        assert_eq!(stats.total_nodes, 2);
+        assert!(stats.visible_nodes >= 1);
+        let requests = state.take_requests();
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            CanvasRequest::TerminalSpawn { .. }
+        )));
+        assert!(state.doc.node(&runner).is_some());
+        assert!(!state.terminal_focused());
+
+        state.set_terminal_snapshot(&terminal, TerminalSnapshot::empty(100, 30));
+
+        // Second frame after spawn: snapshot rendering must not request another
+        // spawn, and focus can be cleared without panicking.
+        egui::__run_test_ui(|ui| {
+            let _ = state.ui(ui);
+        });
+        assert!(!state
+            .take_requests()
+            .iter()
+            .any(|request| matches!(request, CanvasRequest::TerminalSpawn { .. })));
+    }
+
+    #[test]
+    fn runner_command_edits_persist_into_the_canvas_node() {
+        let mut state = CanvasState::new();
+        let runner = state.add_runner_card(WorldPos::new(0.0, 0.0));
+        state.camera.set_zoom_immediate(1.2);
+        let runtime = state.runtime.get_mut(&runner).expect("runner runtime");
+        runtime.runner.command = "cargo check".to_owned();
+        runtime.runner.output = "ok".to_owned();
+        // Simulate the card outcome path used by the canvas.
+        if let Some(node) = state.doc.node_mut(&runner) {
+            node.set_lms_command("cargo check");
+        }
+        assert_eq!(
+            state.doc.node(&runner).and_then(|node| node.lms_command()),
+            Some("cargo check")
+        );
+    }
+
+    #[test]
+    fn terminal_input_maps_text_special_keys_and_ctrl() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text("привет".to_owned()));
+        raw.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        });
+        let mut bytes = Vec::new();
+        let mut output = ctx.run_ui(raw, |_ui| {
+            bytes = collect_terminal_input(&ctx);
+        });
+        output.textures_delta.clear();
+        assert_eq!(bytes, b"\xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\r\x03");
     }
 
     #[test]

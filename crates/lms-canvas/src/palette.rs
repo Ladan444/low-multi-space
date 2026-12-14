@@ -27,6 +27,8 @@ pub struct Palette {
     pub accent_text: Color32,
     pub accent_link: Color32,
     pub accent_group: Color32,
+    pub accent_terminal: Color32,
+    pub accent_runner: Color32,
 
     pub group_fill: Color32,
     pub group_stroke: Color32,
@@ -67,6 +69,8 @@ impl Palette {
             accent_text: Color32::from_rgb(143, 163, 200),
             accent_link: Color32::from_rgb(86, 200, 216),
             accent_group: Color32::from_rgb(167, 139, 250),
+            accent_terminal: Color32::from_rgb(91, 214, 162),
+            accent_runner: Color32::from_rgb(224, 168, 92),
 
             group_fill: Color32::from_rgba_unmultiplied(124, 140, 255, 16),
             group_stroke: Color32::from_rgba_unmultiplied(124, 140, 255, 72),
@@ -86,6 +90,12 @@ impl Palette {
     pub fn accent_for(&self, node: &CanvasNode) -> Color32 {
         if node.is_scratchpad() {
             return self.accent_scratch;
+        }
+        if node.is_terminal() {
+            return self.accent_terminal;
+        }
+        if node.is_runner() {
+            return self.accent_runner;
         }
         match node.node_type {
             NodeType::File => self.accent_markdown,

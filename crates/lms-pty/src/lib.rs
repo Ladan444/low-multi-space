@@ -1,15 +1,22 @@
-//! Terminal primitives used by the Phase 2 terminal card.
+//! Terminal primitives: terminal sizing, shell discovery, bounded scrollback,
+//! an `alacritty_terminal` ANSI model and a ConPTY/Unix PTY session.
 //!
-//! Phase 1 ships the stable, testable foundation that does not require a
-//! platform PTY: terminal sizing, shell discovery and a bounded scrollback
-//! buffer that the future `alacritty_terminal` backend will feed.
+//! I/O and ANSI parsing run on dedicated threads; the UI consumes immutable
+//! [`TerminalSnapshot`] values only.
+
+mod terminal;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub use terminal::{
+    RgbColor, TerminalCell, TerminalEvent, TerminalEventSink, TerminalModel, TerminalPalette,
+    TerminalSession, TerminalSnapshot, TerminalSpec,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PtyError {
     #[error("terminal must have at least one row and one column")]
     EmptySize,
@@ -17,6 +24,10 @@ pub enum PtyError {
     SizeTooLarge { rows: u16, cols: u16, max: u16 },
     #[error("scrollback capacity must be greater than zero")]
     ZeroCapacity,
+    #[error("failed to spawn terminal process: {0}")]
+    Spawn(String),
+    #[error("terminal i/o error: {0}")]
+    Io(String),
 }
 
 /// Maximum supported rows/columns per dimension.

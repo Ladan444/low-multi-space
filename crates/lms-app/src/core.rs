@@ -6,6 +6,7 @@
 //! completion calls `ctx.request_repaint()`. No file I/O ever runs inside
 //! `App::ui`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -13,10 +14,14 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::Context;
-use lms_types::CanvasFile;
+use lms_pty::{
+    TerminalEvent, TerminalEventSink, TerminalSession, TerminalSnapshot, TerminalSpec,
+};
+use lms_types::{CanvasFile, NodeId, NodeValue};
 use lms_vault::{Vault, VaultIndex, WriteSuppressionRegistry};
+use lms_workflow::{RunSpec, WorkflowBus, run_headless};
 use tokio::runtime::{Handle, Runtime};
-use tokio::task::JoinError;
+use tokio::task::{AbortHandle, JoinError};
 
 #[derive(Debug, Clone)]
 struct CachedIndex {
@@ -66,6 +71,34 @@ pub enum CoreRequest {
         root: PathBuf,
         ticket: u64,
     },
+    SpawnTerminal {
+        id: NodeId,
+        spec: TerminalSpec,
+    },
+    TerminalInput {
+        id: NodeId,
+        bytes: Vec<u8>,
+    },
+    TerminalResize {
+        id: NodeId,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalScroll {
+        id: NodeId,
+        delta: i32,
+    },
+    TerminalClose {
+        id: NodeId,
+    },
+    RunHeadless {
+        id: NodeId,
+        command: String,
+        cwd: PathBuf,
+    },
+    CancelHeadless {
+        id: NodeId,
+    },
     Shutdown,
 }
 
@@ -102,6 +135,35 @@ pub enum CoreEvent {
         entries: Vec<lms_vault::IndexEntry>,
         warnings: Vec<String>,
     },
+    TerminalSpawned {
+        id: NodeId,
+        pid: Option<u32>,
+    },
+    TerminalSnapshot {
+        id: NodeId,
+        snapshot: TerminalSnapshot,
+    },
+    TerminalExited {
+        id: NodeId,
+        code: Option<u32>,
+    },
+    TerminalError {
+        id: NodeId,
+        message: String,
+    },
+    RunnerFinished {
+        id: NodeId,
+        output: String,
+        success: bool,
+        code: Option<i32>,
+    },
+    RunnerError {
+        id: NodeId,
+        message: String,
+    },
+    RunnerCancelled {
+        id: NodeId,
+    },
     Failed {
         context: String,
         message: String,
@@ -115,6 +177,8 @@ pub struct CoreBridge {
     dispatcher: Option<JoinHandle<()>>,
     runtime: Option<Runtime>,
     startup_error: Option<String>,
+    terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
+    runners: Arc<Mutex<HashMap<NodeId, AbortHandle>>>,
 }
 
 impl CoreBridge {
@@ -123,6 +187,10 @@ impl CoreBridge {
     pub fn new(repaint: Context) -> Self {
         let registry = Arc::new(WriteSuppressionRegistry::new());
         let index_cache: Arc<Mutex<Option<CachedIndex>>> = Arc::new(Mutex::new(None));
+        let terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let runners: Arc<Mutex<HashMap<NodeId, AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
+        let bus = WorkflowBus::new(64);
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -143,6 +211,8 @@ impl CoreBridge {
                     dispatcher: None,
                     runtime: None,
                     startup_error: Some(format!("Tokio runtime: {error}")),
+                    terminals,
+                    runners,
                 };
             }
         };
@@ -152,6 +222,9 @@ impl CoreBridge {
         let handle = runtime.handle().clone();
         let thread_registry = Arc::clone(&registry);
         let thread_cache = Arc::clone(&index_cache);
+        let thread_terminals = Arc::clone(&terminals);
+        let thread_runners = Arc::clone(&runners);
+        let thread_bus = bus.clone();
         let dispatcher = std::thread::Builder::new()
             .name("lms-core-dispatch".to_owned())
             .spawn(move || {
@@ -166,6 +239,9 @@ impl CoreBridge {
                         repaint.clone(),
                         Arc::clone(&thread_registry),
                         Arc::clone(&thread_cache),
+                        Arc::clone(&thread_terminals),
+                        Arc::clone(&thread_runners),
+                        thread_bus.clone(),
                     );
                 }
             });
@@ -184,6 +260,8 @@ impl CoreBridge {
             dispatcher,
             runtime: Some(runtime),
             startup_error,
+            terminals,
+            runners,
         }
     }
 
@@ -221,6 +299,14 @@ impl Drop for CoreBridge {
         if let Some(dispatcher) = self.dispatcher.take() {
             let _ = dispatcher.join();
         }
+        if let Ok(mut runners) = self.runners.lock() {
+            for (_, handle) in runners.drain() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut terminals) = self.terminals.lock() {
+            terminals.clear();
+        }
         // Dropping the runtime aborts pending tasks and waits for blocking work.
         self.runtime = None;
     }
@@ -233,24 +319,224 @@ fn spawn_request(
     repaint: Context,
     registry: Arc<WriteSuppressionRegistry>,
     index_cache: Arc<Mutex<Option<CachedIndex>>>,
+    terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
+    runners: Arc<Mutex<HashMap<NodeId, AbortHandle>>>,
+    bus: WorkflowBus,
 ) {
     handle.spawn(async move {
-        let context = request_label(&request);
-        let result = tokio::task::spawn_blocking(move || {
-            execute(request, &registry, &index_cache)
-        })
-        .await;
-        let event = match result {
-            Ok(event) => event,
-            Err(error) => CoreEvent::Failed {
-                context,
-                message: join_error_message(error),
-            },
-        };
-        if events.send(event).is_ok() {
-            repaint.request_repaint();
+        match request {
+            CoreRequest::SpawnTerminal { id, spec } => {
+                spawn_terminal_session(id, spec, terminals, events, repaint).await;
+            }
+            CoreRequest::TerminalInput { id, bytes } => {
+                let session = terminal_session(&terminals, &id);
+                if let Some(session) = session {
+                    let result =
+                        tokio::task::spawn_blocking(move || session.write(&bytes)).await;
+                    if let Ok(Err(error)) = result {
+                        send_event(
+                            &events,
+                            &repaint,
+                            CoreEvent::TerminalError {
+                                id,
+                                message: error.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            CoreRequest::TerminalResize { id, cols, rows } => {
+                let session = terminal_session(&terminals, &id);
+                if let Some(session) = session {
+                    let result = tokio::task::spawn_blocking(move || session.resize(cols, rows))
+                        .await;
+                    if let Ok(Err(error)) = result {
+                        send_event(
+                            &events,
+                            &repaint,
+                            CoreEvent::TerminalError {
+                                id,
+                                message: error.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            CoreRequest::TerminalScroll { id, delta } => {
+                if let Some(session) = terminal_session(&terminals, &id) {
+                    session.scroll(delta);
+                    repaint.request_repaint();
+                }
+            }
+            CoreRequest::TerminalClose { id } => {
+                let session = terminals
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&id));
+                if let Some(session) = session {
+                    let _ = tokio::task::spawn_blocking(move || drop(session)).await;
+                }
+            }
+            CoreRequest::RunHeadless { id, command, cwd } => {
+                start_runner(id, command, cwd, runners, bus, events, repaint);
+            }
+            CoreRequest::CancelHeadless { id } => {
+                if let Ok(mut map) = runners.lock() {
+                    if let Some(handle) = map.remove(&id) {
+                        handle.abort();
+                    }
+                }
+                send_event(&events, &repaint, CoreEvent::RunnerCancelled { id });
+            }
+            other => {
+                let context = request_label(&other);
+                let result = tokio::task::spawn_blocking(move || {
+                    execute(other, &registry, &index_cache)
+                })
+                .await;
+                let event = match result {
+                    Ok(event) => event,
+                    Err(error) => CoreEvent::Failed {
+                        context,
+                        message: join_error_message(error),
+                    },
+                };
+                send_event(&events, &repaint, event);
+            }
         }
     });
+}
+
+fn send_event(events: &Sender<CoreEvent>, repaint: &Context, event: CoreEvent) {
+    if events.send(event).is_ok() {
+        repaint.request_repaint();
+    }
+}
+
+fn terminal_session(
+    terminals: &Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
+    id: &NodeId,
+) -> Option<Arc<TerminalSession>> {
+    terminals
+        .lock()
+        .ok()
+        .and_then(|map| map.get(id).cloned())
+}
+
+async fn spawn_terminal_session(
+    id: NodeId,
+    spec: TerminalSpec,
+    terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
+    events: Sender<CoreEvent>,
+    repaint: Context,
+) {
+    let existing = terminals.lock().ok().and_then(|mut map| map.remove(&id));
+    if let Some(existing) = existing {
+        let _ = tokio::task::spawn_blocking(move || drop(existing)).await;
+    }
+
+    let sink_events = events.clone();
+    let sink_repaint = repaint.clone();
+    let sink_id = id.clone();
+    let sink: TerminalEventSink = Arc::new(move |event| {
+        let core_event = match event {
+            TerminalEvent::Snapshot(snapshot) => CoreEvent::TerminalSnapshot {
+                id: sink_id.clone(),
+                snapshot,
+            },
+            TerminalEvent::Exited { code } => CoreEvent::TerminalExited {
+                id: sink_id.clone(),
+                code,
+            },
+            TerminalEvent::Error(message) => CoreEvent::TerminalError {
+                id: sink_id.clone(),
+                message,
+            },
+        };
+        send_event(&sink_events, &sink_repaint, core_event);
+    });
+
+    let result = tokio::task::spawn_blocking(move || TerminalSession::spawn(spec, sink)).await;
+    match result {
+        Ok(Ok(session)) => {
+            let pid = session.pid();
+            if let Ok(mut map) = terminals.lock() {
+                map.insert(id.clone(), Arc::new(session));
+            }
+            send_event(&events, &repaint, CoreEvent::TerminalSpawned { id, pid });
+        }
+        Ok(Err(error)) => send_event(
+            &events,
+            &repaint,
+            CoreEvent::TerminalError {
+                id,
+                message: error.to_string(),
+            },
+        ),
+        Err(error) => send_event(
+            &events,
+            &repaint,
+            CoreEvent::TerminalError {
+                id,
+                message: join_error_message(error),
+            },
+        ),
+    }
+}
+
+fn start_runner(
+    id: NodeId,
+    command: String,
+    cwd: PathBuf,
+    runners: Arc<Mutex<HashMap<NodeId, AbortHandle>>>,
+    bus: WorkflowBus,
+    events: Sender<CoreEvent>,
+    repaint: Context,
+) {
+    let runners_for_task = Arc::clone(&runners);
+    let task_id = id.clone();
+    let task = tokio::spawn(async move {
+        let spec = RunSpec::shell(command)
+            .cwd(cwd)
+            .timeout(Duration::from_secs(300));
+        let event = match run_headless(spec).await {
+            Ok(output) => {
+                let payload = if output.stdout.trim().is_empty() {
+                    output.stderr.clone()
+                } else {
+                    output.stdout.clone()
+                };
+                bus.publish(task_id.clone(), Arc::new(NodeValue::text(payload)));
+                let combined = if output.stderr.trim().is_empty() {
+                    output.stdout
+                } else if output.stdout.trim().is_empty() {
+                    output.stderr
+                } else {
+                    format!("{}\n{}", output.stdout, output.stderr)
+                };
+                CoreEvent::RunnerFinished {
+                    id: task_id.clone(),
+                    output: combined,
+                    success: output.success,
+                    code: output.code,
+                }
+            }
+            Err(error) => CoreEvent::RunnerError {
+                id: task_id.clone(),
+                message: error.to_string(),
+            },
+        };
+        if let Ok(mut map) = runners_for_task.lock() {
+            map.remove(&task_id);
+        }
+        send_event(&events, &repaint, event);
+    });
+
+    if let Ok(mut map) = runners.lock() {
+        if let Some(previous) = map.insert(id, task.abort_handle()) {
+            previous.abort();
+        }
+    }
 }
 
 fn join_error_message(error: JoinError) -> String {
@@ -270,6 +556,13 @@ fn request_label(request: &CoreRequest) -> String {
         CoreRequest::WriteScratchpad { .. } => "write scratchpad".to_owned(),
         CoreRequest::Search { .. } => "search".to_owned(),
         CoreRequest::RefreshIndex { .. } => "refresh index".to_owned(),
+        CoreRequest::SpawnTerminal { .. } => "spawn terminal".to_owned(),
+        CoreRequest::TerminalInput { .. } => "terminal input".to_owned(),
+        CoreRequest::TerminalResize { .. } => "terminal resize".to_owned(),
+        CoreRequest::TerminalScroll { .. } => "terminal scroll".to_owned(),
+        CoreRequest::TerminalClose { .. } => "terminal close".to_owned(),
+        CoreRequest::RunHeadless { .. } => "run headless".to_owned(),
+        CoreRequest::CancelHeadless { .. } => "cancel headless".to_owned(),
         CoreRequest::Shutdown => "shutdown".to_owned(),
     }
 }
@@ -356,6 +649,16 @@ fn execute(
         CoreRequest::Shutdown => CoreEvent::Failed {
             context: "shutdown".to_owned(),
             message: "core shut down".to_owned(),
+        },
+        CoreRequest::SpawnTerminal { .. }
+        | CoreRequest::TerminalInput { .. }
+        | CoreRequest::TerminalResize { .. }
+        | CoreRequest::TerminalScroll { .. }
+        | CoreRequest::TerminalClose { .. }
+        | CoreRequest::RunHeadless { .. }
+        | CoreRequest::CancelHeadless { .. } => CoreEvent::Failed {
+            context: "terminal".to_owned(),
+            message: "this request is handled by the async dispatcher".to_owned(),
         },
     }
 }
@@ -544,6 +847,73 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         false
+    }
+
+    #[test]
+    fn bridge_runs_terminal_and_headless_runner() {
+        let ctx = egui::Context::default();
+        let bridge = CoreBridge::new(ctx);
+        let terminal_id = NodeId::new("term").expect("id");
+        bridge.send(CoreRequest::SpawnTerminal {
+            id: terminal_id.clone(),
+            spec: TerminalSpec::shell(60, 12),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut spawned = false;
+        let mut saw_output = false;
+        while Instant::now() < deadline && !saw_output {
+            for event in bridge.drain() {
+                match event {
+                    CoreEvent::TerminalSpawned { id, .. } if id == terminal_id => {
+                        spawned = true;
+                    }
+                    CoreEvent::TerminalSnapshot { id, snapshot } if id == terminal_id => {
+                        if spawned && snapshot.plain_text().contains("PS ") {
+                            let _ = bridge.send(CoreRequest::TerminalInput {
+                                id: terminal_id.clone(),
+                                bytes: b"echo lms-terminal\r\n".to_vec(),
+                            });
+                        }
+                        if snapshot.plain_text().contains("lms-terminal") {
+                            saw_output = true;
+                        }
+                    }
+                    CoreEvent::TerminalError { message, .. } => {
+                        panic!("terminal error: {message}");
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(spawned, "terminal was not spawned");
+        assert!(saw_output, "terminal did not echo marker");
+        bridge.send(CoreRequest::TerminalClose {
+            id: terminal_id,
+        });
+
+        let runner_id = NodeId::new("runner").expect("id");
+        bridge.send(CoreRequest::RunHeadless {
+            id: runner_id.clone(),
+            command: "echo lms-runner".to_owned(),
+            cwd: std::env::temp_dir(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while Instant::now() < deadline && finished.is_none() {
+            for event in bridge.drain() {
+                if let CoreEvent::RunnerFinished { id, output, success, code } = event {
+                    if id == runner_id {
+                        finished = Some((output, success, code));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let (output, success, _code) = finished.expect("runner finished");
+        assert!(success, "runner failed");
+        assert!(output.contains("lms-runner"), "runner output: {output}");
     }
 
     #[test]

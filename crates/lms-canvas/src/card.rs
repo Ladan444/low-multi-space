@@ -5,11 +5,15 @@
 //! `Ui`. The function is deliberately free of document/state mutation: it
 //! reports interactions back to [`crate::CanvasState`].
 
+use std::time::Instant;
+
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, TextEdit, TextStyle, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rect, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, TextEdit, TextFormat, TextStyle, Ui, UiBuilder, Vec2, pos2, vec2,
 };
+use egui::text::LayoutJob;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use lms_pty::TerminalSnapshot;
 use lms_types::{CanvasNode, NodeType};
 
 use crate::camera::Camera;
@@ -17,12 +21,78 @@ use crate::lod::Lod;
 use crate::palette::Palette;
 
 const HEADER_WORLD: f32 = 30.0;
+const TERMINAL_FONT_BASE: f32 = 13.0;
+const TERMINAL_LINE_HEIGHT: f32 = 1.32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CardMode {
     #[default]
     Preview,
     Edit,
+}
+
+/// Terminal UI state (PTY process lives in the core runtime).
+#[derive(Debug, Clone)]
+pub struct TerminalView {
+    pub snapshot: Option<TerminalSnapshot>,
+    pub requested_cols: u16,
+    pub requested_rows: u16,
+    pub spawn_requested: bool,
+    pub exited: Option<Option<u32>>,
+    pub error: Option<String>,
+    pub pid: Option<u32>,
+    pub last_resize: Option<Instant>,
+}
+
+impl Default for TerminalView {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            requested_cols: 80,
+            requested_rows: 24,
+            spawn_requested: false,
+            exited: None,
+            error: None,
+            pid: None,
+            last_resize: None,
+        }
+    }
+}
+
+impl TerminalView {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn preview_line(&self) -> String {
+        self.snapshot
+            .as_ref()
+            .map(TerminalSnapshot::last_non_empty_line)
+            .filter(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+    }
+}
+
+/// Headless runner UI state.
+#[derive(Debug, Clone)]
+pub struct RunnerRuntime {
+    pub command: String,
+    pub output: String,
+    pub running: bool,
+    pub exit: Option<i32>,
+    pub error: Option<String>,
+}
+
+impl Default for RunnerRuntime {
+    fn default() -> Self {
+        Self {
+            command: "echo hello".to_owned(),
+            output: String::new(),
+            running: false,
+            exit: None,
+            error: None,
+        }
+    }
 }
 
 /// Per-node UI state that is not part of the `.canvas` document.
@@ -35,6 +105,8 @@ pub struct CardRuntime {
     pub error: Option<String>,
     /// Edited since the last vault write.
     pub dirty: bool,
+    pub terminal: TerminalView,
+    pub runner: RunnerRuntime,
 }
 
 impl CardRuntime {
@@ -45,11 +117,20 @@ impl CardRuntime {
             loaded: !node.is_markdown(),
             error: None,
             dirty: false,
+            terminal: TerminalView::default(),
+            runner: RunnerRuntime {
+                command: node
+                    .lms_command()
+                    .filter(|command| !command.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "echo hello".to_owned()),
+                ..RunnerRuntime::default()
+            },
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CardOutcome {
     pub clicked: bool,
     pub drag_started: bool,
@@ -57,6 +138,13 @@ pub struct CardOutcome {
     pub resize_delta: Vec2,
     pub changed_node_text: bool,
     pub changed_runtime_text: bool,
+    pub terminal_clicked: bool,
+    pub terminal_restart: bool,
+    pub terminal_scroll: i32,
+    pub terminal_grid: Option<(u16, u16)>,
+    pub runner_run: bool,
+    pub runner_stop: bool,
+    pub runner_command_changed: bool,
 }
 
 /// Render a single card and report interactions.
@@ -72,6 +160,7 @@ pub fn show_card(
     lod: Lod,
     selected: bool,
     highlighted: bool,
+    terminal_focused: bool,
 ) -> CardOutcome {
     let screen = camera.world_to_screen_rect(node.world_rect(), canvas_rect);
     if screen.width() < 1.0 || screen.height() < 1.0 || !screen.intersects(canvas_rect) {
@@ -126,7 +215,9 @@ pub fn show_card(
         );
     }
 
-    let border_color = if selected || highlighted {
+    let border_color = if terminal_focused {
+        palette.accent_terminal
+    } else if selected || highlighted {
         palette.accent
     } else if hovered {
         palette.card_border_hover
@@ -138,7 +229,7 @@ pub fn show_card(
     painter.rect_stroke(
         screen,
         radius,
-        Stroke::new(if selected { 2.0 } else { 1.0 }, border_color),
+        Stroke::new(if selected || terminal_focused { 2.0 } else { 1.0 }, border_color),
         StrokeKind::Inside,
     );
 
@@ -220,6 +311,36 @@ pub fn show_card(
         }
     }
 
+    // Terminal restart pill.
+    if node.is_terminal()
+        && lod == Lod::Two
+        && (runtime.terminal.exited.is_some() || runtime.terminal.error.is_some())
+        && header.width() > 120.0
+    {
+        let button_width = (58.0 * zoom).clamp(42.0, 90.0);
+        let button_rect = Rect::from_min_max(
+            pos2(header.right() - button_width - 6.0, header.top() + 2.0),
+            pos2(header.right() - 6.0, header.bottom() - 2.0),
+        );
+        if button_rect.width() > 20.0 && button_rect.height() > 12.0 {
+            let mut header_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("lms-terminal-restart", node.id.as_str()))
+                    .max_rect(button_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            header_ui.set_clip_rect(button_rect.intersect(canvas_rect));
+            apply_zoom(&mut header_ui, zoom * 0.82);
+            if header_ui
+                .button("⟳")
+                .on_hover_text("Перезапустить терминал")
+                .clicked()
+            {
+                outcome.terminal_restart = true;
+            }
+        }
+    }
+
     // Body.
     let pad = (10.0 * zoom).clamp(3.0, 26.0);
     let body_rect = Rect::from_min_max(
@@ -262,7 +383,21 @@ pub fn show_card(
         child.style_mut().visuals.text_edit_bg_color = Some(Color32::TRANSPARENT);
         child.style_mut().visuals.extreme_bg_color = Color32::TRANSPARENT;
 
-        match node.node_type {
+        if node.is_terminal() {
+            show_terminal(
+                &mut child,
+                &painter,
+                body_rect,
+                runtime,
+                palette,
+                zoom,
+                terminal_focused,
+                &mut outcome,
+            );
+        } else if node.is_runner() {
+            show_runner(&mut child, runtime, palette, body_rect, &mut outcome);
+        } else {
+            match node.node_type {
             NodeType::Group => {}
             NodeType::Link => {
                 if let Some(url) = node.url.clone() {
@@ -307,6 +442,7 @@ pub fn show_card(
                 if text_editor(&mut child, text, false, body_rect) {
                     outcome.changed_node_text = true;
                 }
+            }
             }
         }
     }
@@ -386,6 +522,315 @@ fn text_editor(ui: &mut Ui, text: &mut String, monospace: bool, body_rect: Rect)
     changed
 }
 
+fn show_terminal(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    body_rect: Rect,
+    runtime: &mut CardRuntime,
+    palette: &Palette,
+    zoom: f32,
+    focused: bool,
+    outcome: &mut CardOutcome,
+) {
+    painter.rect_filled(body_rect, CornerRadius::same(4), palette.canvas_bg);
+    let font_size = (TERMINAL_FONT_BASE * zoom).clamp(8.0, 34.0);
+    let font = FontId::monospace(font_size);
+    let char_width = painter
+        .layout_no_wrap("M".to_owned(), font.clone(), palette.text)
+        .size()
+        .x
+        .max(1.0);
+    let row_height = (font_size * TERMINAL_LINE_HEIGHT).max(1.0);
+    let cols = ((body_rect.width() / char_width).floor() as usize).clamp(2, 400) as u16;
+    let rows = ((body_rect.height() / row_height).floor() as usize).clamp(1, 200) as u16;
+    if runtime.terminal.requested_cols != cols || runtime.terminal.requested_rows != rows {
+        outcome.terminal_grid = Some((cols, rows));
+    }
+
+    let response = ui.interact(
+        body_rect,
+        ui.scope_id().with("lms-terminal-body"),
+        Sense::click(),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Text);
+        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        if scroll.abs() > 0.5 {
+            outcome.terminal_scroll = (scroll / row_height).round() as i32;
+        }
+    }
+    if response.clicked() {
+        outcome.terminal_clicked = true;
+    }
+
+    let Some(snapshot) = runtime.terminal.snapshot.as_ref() else {
+        let message = runtime
+            .terminal
+            .error
+            .clone()
+            .unwrap_or_else(|| "Запуск PTY…".to_owned());
+        painter.text(
+            body_rect.center(),
+            Align2::CENTER_CENTER,
+            message,
+            FontId::proportional((12.0 * zoom).clamp(8.0, 26.0)),
+            if runtime.terminal.error.is_some() {
+                palette.accent_scratch
+            } else {
+                palette.text_weak
+            },
+        );
+        return;
+    };
+
+    let painter = painter.with_clip_rect(body_rect);
+    let background = palette.canvas_bg;
+    let visible_rows = usize::from(rows).min(snapshot.rows);
+    let visible_cols = usize::from(cols).min(snapshot.cols);
+    let default_cell = TerminalCellColors {
+        fg: palette.text,
+        bg: background,
+    };
+
+    for row in 0..visible_rows {
+        let y = body_rect.top() + row as f32 * row_height;
+
+        // Background runs.
+        let mut run_start = 0usize;
+        let mut run_bg = cell_colors(&snapshot, row, 0, default_cell).bg;
+        for col in 1..=visible_cols {
+            let bg = if col < visible_cols {
+                cell_colors(&snapshot, row, col, default_cell).bg
+            } else {
+                background
+            };
+            if bg != run_bg {
+                if run_bg != background {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            pos2(
+                                body_rect.left() + run_start as f32 * char_width,
+                                y,
+                            ),
+                            vec2(
+                                (col - run_start) as f32 * char_width,
+                                row_height,
+                            ),
+                        ),
+                        0,
+                        run_bg,
+                    );
+                }
+                run_start = col;
+                run_bg = bg;
+            }
+        }
+
+        // Foreground runs.
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        let mut run = String::new();
+        let mut run_fg = cell_colors(&snapshot, row, 0, default_cell).fg;
+        for col in 0..visible_cols {
+            let cell = snapshot.cell(row, col);
+            let colors = cell_colors(&snapshot, row, col, default_cell);
+            if colors.fg != run_fg {
+                if !run.is_empty() {
+                    job.append(
+                        &run,
+                        0.0,
+                        TextFormat {
+                            font_id: font.clone(),
+                            color: run_fg,
+                            ..Default::default()
+                        },
+                    );
+                    run.clear();
+                }
+                run_fg = colors.fg;
+            }
+            if let Some(cell) = cell {
+                if !cell.spacer {
+                    run.push(if cell.hidden { ' ' } else { cell.ch });
+                }
+            } else {
+                run.push(' ');
+            }
+        }
+        if !run.is_empty() {
+            job.append(
+                &run,
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: run_fg,
+                    ..Default::default()
+                },
+            );
+        }
+        if !job.text.is_empty() {
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            painter.galley(pos2(body_rect.left(), y), galley, palette.text);
+        }
+    }
+
+    if snapshot.display_offset == 0 {
+        if let Some((row, col)) = snapshot.cursor {
+            if row < visible_rows && col < visible_cols {
+                let cursor_rect = Rect::from_min_size(
+                    pos2(
+                        body_rect.left() + col as f32 * char_width,
+                        body_rect.top() + row as f32 * row_height,
+                    ),
+                    vec2(char_width, row_height),
+                );
+                let cursor_color = if focused {
+                    palette.accent_terminal
+                } else {
+                    Color32::from_rgba_unmultiplied(91, 214, 162, 120)
+                };
+                painter.rect_filled(cursor_rect, 0, cursor_color);
+            }
+        }
+    } else {
+        painter.text(
+            pos2(body_rect.right() - 6.0, body_rect.top() + 4.0),
+            Align2::RIGHT_TOP,
+            format!("↑ {}", snapshot.display_offset),
+            FontId::monospace(9.0),
+            palette.text_faint,
+        );
+    }
+
+    if let Some(error) = &runtime.terminal.error {
+        painter.text(
+            pos2(body_rect.left() + 6.0, body_rect.bottom() - 4.0),
+            Align2::LEFT_BOTTOM,
+            error,
+            FontId::proportional((10.0 * zoom).clamp(7.0, 16.0)),
+            palette.accent_scratch,
+        );
+    } else if let Some(code) = runtime.terminal.exited {
+        let label = match code {
+            Some(code) => format!("процесс завершён · код {code}"),
+            None => "процесс завершён".to_owned(),
+        };
+        painter.text(
+            pos2(body_rect.left() + 6.0, body_rect.bottom() - 4.0),
+            Align2::LEFT_BOTTOM,
+            label,
+            FontId::proportional((10.0 * zoom).clamp(7.0, 16.0)),
+            palette.text_faint,
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TerminalCellColors {
+    fg: Color32,
+    bg: Color32,
+}
+
+fn cell_colors(
+    snapshot: &TerminalSnapshot,
+    row: usize,
+    col: usize,
+    default_cell: TerminalCellColors,
+) -> TerminalCellColors {
+    let Some(cell) = snapshot.cell(row, col) else {
+        return default_cell;
+    };
+    let fg = rgb(cell.fg);
+    let bg = rgb(cell.bg);
+    if cell.inverse {
+        TerminalCellColors { fg: bg, bg: fg }
+    } else {
+        TerminalCellColors { fg, bg }
+    }
+}
+
+fn rgb(color: lms_pty::RgbColor) -> Color32 {
+    Color32::from_rgb(color.r, color.g, color.b)
+}
+
+fn show_runner(
+    ui: &mut Ui,
+    runtime: &mut CardRuntime,
+    palette: &Palette,
+    body_rect: Rect,
+    outcome: &mut CardOutcome,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("$")
+                .monospace()
+                .color(palette.accent_runner),
+        );
+        let width = (ui.available_width() - 64.0).max(60.0);
+        let command = ui.add(
+            TextEdit::singleline(&mut runtime.runner.command)
+                .font(TextStyle::Monospace)
+                .desired_width(width)
+                .hint_text("команда…"),
+        );
+        if command.changed() {
+            outcome.runner_command_changed = true;
+        }
+        if runtime.runner.running {
+            if ui.button("■").on_hover_text("Остановить").clicked() {
+                outcome.runner_stop = true;
+            }
+        } else if ui.button("▶").on_hover_text("Выполнить").clicked() {
+            outcome.runner_run = true;
+        }
+    });
+
+    if runtime.runner.running {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("выполняется…").small().color(palette.text_weak));
+        });
+    }
+    if let Some(error) = &runtime.runner.error {
+        ui.colored_label(palette.accent_scratch, error);
+    }
+    if let Some(exit) = runtime.runner.exit {
+        let color = if exit == 0 {
+            palette.accent_terminal
+        } else {
+            Color32::from_rgb(255, 107, 107)
+        };
+        ui.label(
+            RichText::new(format!("exit {exit}"))
+                .small()
+                .monospace()
+                .color(color),
+        );
+    }
+
+    let output_height = (body_rect.height() - 52.0).max(40.0);
+    ScrollArea::vertical()
+        .id_salt(("lms-runner-output", ui.scope_id()))
+        .max_height(output_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let text = if runtime.runner.output.is_empty() {
+                "нет вывода"
+            } else {
+                &runtime.runner.output
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .monospace()
+                        .size(11.5)
+                        .color(palette.text_weak),
+                )
+                .wrap(),
+            );
+        });
+}
+
 fn paint_snippet(
     painter: &egui::Painter,
     node: &CanvasNode,
@@ -394,11 +839,32 @@ fn paint_snippet(
     zoom: f32,
     palette: &Palette,
 ) {
-    let source = match node.node_type {
-        NodeType::Text => node.text.as_deref().unwrap_or_default(),
-        NodeType::File => runtime.text.as_str(),
-        NodeType::Link => node.url.as_deref().unwrap_or_default(),
-        NodeType::Group => return,
+    let source: String = if node.is_terminal() {
+        let line = runtime.terminal.preview_line();
+        if line.trim().is_empty() {
+            node.lms_command()
+                .filter(|command| !command.trim().is_empty())
+                .unwrap_or("Terminal")
+                .to_owned()
+        } else {
+            line
+        }
+    } else if node.is_runner() {
+        let last = runtime
+            .runner
+            .output
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        format!("$ {}\n{last}", runtime.runner.command)
+    } else {
+        match node.node_type {
+            NodeType::Text => node.text.clone().unwrap_or_default(),
+            NodeType::File => runtime.text.clone(),
+            NodeType::Link => node.url.clone().unwrap_or_default(),
+            NodeType::Group => return,
+        }
     };
     let trimmed = source.trim();
     if trimmed.is_empty() || body_rect.width() < 20.0 || body_rect.height() < 12.0 {

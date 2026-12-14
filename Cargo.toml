@@ -19,6 +19,8 @@ license = "MIT"
 lms-types = { path = "crates/lms-types" }
 lms-vault = { path = "crates/lms-vault" }
 lms-canvas = { path = "crates/lms-canvas" }
+lms-pty = { path = "crates/lms-pty" }
+lms-workflow = { path = "crates/lms-workflow" }
 
 eframe = { version = "0.38", default-features = false, features = [
     "wgpu",
