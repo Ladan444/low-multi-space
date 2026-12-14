@@ -1089,8 +1089,9 @@ impl CanvasState {
 
 fn collect_terminal_input(ctx: &egui::Context) -> Vec<u8> {
     let mut out = Vec::new();
-    ctx.input(|input| {
-        for event in &input.events {
+    ctx.input_mut(|input| {
+        let events = std::mem::take(&mut input.events);
+        for event in &events {
             match event {
                 Event::Text(text) => out.extend_from_slice(text.as_bytes()),
                 Event::Paste(text) => {

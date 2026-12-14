@@ -2116,7 +2116,9 @@ fn terminal_spec(
     } else {
         let mut parts = trimmed.split_whitespace();
         let program = parts.next().unwrap_or_default();
-        debug_assert!(!program.is_empty());
+        let program = lms_pty::find_on_path(program)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.to_owned());
         TerminalSpec::command(program, parts.map(str::to_owned).collect(), cols, rows)
     };
     if let Some(cwd) = cwd {
@@ -2393,6 +2395,30 @@ mod tests {
                 app.state.ui(ui);
             });
         });
+    }
+
+    #[test]
+    fn send_to_agent_creates_terminal_and_queues_prompt() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let source = NodeId::new("note-test").expect("id");
+        let before = app.state.doc.nodes.len();
+        app.send_to_agent(&source, "# Привет агенту");
+        assert_eq!(app.state.doc.nodes.len(), before + 1);
+        assert!(app
+            .state
+            .doc
+            .nodes
+            .last()
+            .is_some_and(|node| node.is_terminal()));
+        assert_eq!(app.pending_terminal_input.len(), 1);
+        assert!(app.state.terminal_focused());
+
+        let existing = NodeId::new("terminal-test").expect("id");
+        app.state.focus_terminal(&existing);
+        app.send_to_agent(&source, "hello");
+        assert_eq!(app.pending_terminal_input.len(), 1);
+        assert!(app.status.contains("Send to Terminal"));
     }
 
     #[test]

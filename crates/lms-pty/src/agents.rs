@@ -18,12 +18,17 @@ impl AgentPreset {
     }
 
     pub fn defaults() -> Vec<Self> {
+        let custom = if cfg!(windows) {
+            "pwsh -NoLogo"
+        } else {
+            "sh"
+        };
         vec![
             Self::new("Default Shell", ""),
             Self::new("Claude Code", "claude"),
             Self::new("Aider", "aider"),
             Self::new("Ollama", "ollama run llama3"),
-            Self::new("Custom Command", ""),
+            Self::new("Custom Command", custom),
         ]
     }
 
@@ -57,5 +62,6 @@ mod tests {
         );
         assert_eq!(presets[0].display_command(), "Default shell");
         assert_eq!(presets[1].command, "claude");
+        assert!(!presets[4].command.is_empty());
     }
 }

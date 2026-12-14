@@ -1,0 +1,29 @@
+# LOW-MULTI-SPACE agent presets
+# Copy to <vault>/.low-multi-space/agents.toml.
+#
+# `default_agent` is used by the "Send to Terminal / Agent" action when no
+# terminal card is focused. Commands are started inside a PTY (ConPTY on
+# Windows) with the vault as working directory.
+
+default_shell = "pwsh"
+default_agent = "Claude Code"
+
+# Overrides the "Custom Command" preset in the terminal header.
+custom = "pwsh -NoLogo"
+
+[[agents]]
+name = "Claude Code"
+command = "claude"
+
+[[agents]]
+name = "Aider"
+command = "aider"
+
+[[agents]]
+name = "Ollama"
+command = "ollama run llama3"
+
+# Extra presets are appended to the header menu.
+[[agents]]
+name = "Local Python"
+command = "python"
