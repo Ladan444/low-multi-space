@@ -211,10 +211,7 @@ impl VaultIndex {
                         continue;
                     }
                     *scores.entry(index).or_insert(0.0) += idf * tf * (K1 + 1.0) / denominator;
-                    matches
-                        .entry(index)
-                        .or_default()
-                        .insert(expanded.clone());
+                    matches.entry(index).or_default().insert(expanded.clone());
                 }
             }
         }
@@ -546,7 +543,10 @@ mod tests {
             loaded.search("рендер", 10).len(),
             index.search("рендер", 10).len()
         );
-        assert_eq!(loaded.backlinks("План_MVP.md"), index.backlinks("План_MVP.md"));
+        assert_eq!(
+            loaded.backlinks("План_MVP.md"),
+            index.backlinks("План_MVP.md")
+        );
     }
 
     #[test]

@@ -175,11 +175,7 @@ impl RunnerControl {
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.inner
-            .pid
-            .lock()
-            .ok()
-            .and_then(|pid| *pid)
+        self.inner.pid.lock().ok().and_then(|pid| *pid)
     }
 
     fn set_pid(&self, pid: Option<u32>) {
@@ -325,6 +321,7 @@ pub async fn run_headless(
     if let Some(task) = stdin_task {
         let _ = task.await;
     }
+    control.set_pid(None);
 
     Ok(RunOutput {
         stdout,
@@ -418,10 +415,7 @@ mod tests {
                 ],
             )
         } else {
-            (
-                "sh".to_owned(),
-                vec!["-c".to_owned(), "wc -c".to_owned()],
-            )
+            ("sh".to_owned(), vec!["-c".to_owned(), "wc -c".to_owned()])
         };
         let spec = RunnerSpec::command(program, args).stdin(payload.clone());
         let (sink, _) = collector();
@@ -469,10 +463,7 @@ mod tests {
         let spec = shell_command(command).timeout(Duration::from_millis(120));
         let (sink, _) = collector();
         let result = run_headless(spec, RunnerControl::new(), sink).await;
-        assert!(
-            matches!(result, Err(RunnerError::Timeout(_))),
-            "{result:?}"
-        );
+        assert!(matches!(result, Err(RunnerError::Timeout(_))), "{result:?}");
     }
 
     #[tokio::test]
@@ -486,10 +477,6 @@ mod tests {
             .await
             .expect("run");
         assert!(output.stdout.contains("vault"), "{:?}", output.stdout);
-        assert!(
-            output.stdout.contains("context.md"),
-            "{:?}",
-            output.stdout
-        );
+        assert!(output.stdout.contains("context.md"), "{:?}", output.stdout);
     }
 }

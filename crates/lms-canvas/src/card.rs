@@ -7,11 +7,11 @@
 
 use std::time::Instant;
 
+use egui::text::LayoutJob;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rect, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, TextEdit, TextFormat, TextStyle, Ui, UiBuilder, Vec2, pos2, vec2,
 };
-use egui::text::LayoutJob;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use lms_pty::{AgentPreset, TerminalSnapshot};
 use lms_types::{CanvasNode, NodeType};
@@ -185,7 +185,11 @@ pub fn show_card(
     if is_group {
         painter.rect_filled(screen, radius, palette.group_fill);
     } else {
-        painter.rect_filled(screen.translate(vec2(0.0, 2.0 * zoom)), radius, palette.card_shadow);
+        painter.rect_filled(
+            screen.translate(vec2(0.0, 2.0 * zoom)),
+            radius,
+            palette.card_shadow,
+        );
         painter.rect_filled(screen, radius, palette.card_bg);
         painter.rect_filled(
             header,
@@ -203,7 +207,10 @@ pub fn show_card(
     painter.rect_filled(
         Rect::from_min_size(
             pos2(screen.left() + 1.0, screen.top() + radius.nw as f32 * 0.5),
-            vec2(stripe_width, (header_height - radius.nw as f32 * 0.5).max(2.0)),
+            vec2(
+                stripe_width,
+                (header_height - radius.nw as f32 * 0.5).max(2.0),
+            ),
         ),
         0,
         accent,
@@ -232,7 +239,14 @@ pub fn show_card(
     painter.rect_stroke(
         screen,
         radius,
-        Stroke::new(if selected || terminal_focused { 2.0 } else { 1.0 }, border_color),
+        Stroke::new(
+            if selected || terminal_focused {
+                2.0
+            } else {
+                1.0
+            },
+            border_color,
+        ),
         StrokeKind::Inside,
     );
 
@@ -279,9 +293,8 @@ pub fn show_card(
 
     // "Send to Terminal / Agent" for note-like cards.
     let mut right_offset = 6.0f32;
-    let send_visible = (node.is_scratchpad() || node.is_markdown())
-        && lod == Lod::Two
-        && header.width() > 220.0;
+    let send_visible =
+        (node.is_scratchpad() || node.is_markdown()) && lod == Lod::Two && header.width() > 220.0;
     if send_visible {
         let send_width = (78.0 * zoom).clamp(54.0, 120.0);
         let send_rect = Rect::from_min_max(
@@ -483,51 +496,51 @@ pub fn show_card(
             show_runner(&mut child, runtime, palette, body_rect, &mut outcome);
         } else {
             match node.node_type {
-            NodeType::Group => {}
-            NodeType::Link => {
-                if let Some(url) = node.url.clone() {
-                    child.hyperlink_to(url.clone(), url);
+                NodeType::Group => {}
+                NodeType::Link => {
+                    if let Some(url) = node.url.clone() {
+                        child.hyperlink_to(url.clone(), url);
+                    }
                 }
-            }
-            NodeType::File => {
-                if node.is_markdown() {
-                    if let Some(error) = runtime.error.clone() {
-                        child.colored_label(palette.accent_scratch, error);
-                    } else if !runtime.loaded {
-                        child
-                            .label("Загрузка заметки…")
-                            .on_hover_text("Чтение файла выполняется в Tokio worker");
-                    } else {
-                        match runtime.mode {
-                            CardMode::Preview => {
-                                ScrollArea::vertical()
-                                    .id_salt(("lms-md-preview", node.id.as_str()))
-                                    .auto_shrink([false, false])
-                                    .show(&mut child, |ui| {
-                                        ui.style_mut().url_in_tooltip = true;
-                                        CommonMarkViewer::new().show(ui, cache, &runtime.text);
-                                    });
-                            }
-                            CardMode::Edit => {
-                                if text_editor(&mut child, &mut runtime.text, true, body_rect) {
-                                    runtime.dirty = true;
-                                    outcome.changed_runtime_text = true;
+                NodeType::File => {
+                    if node.is_markdown() {
+                        if let Some(error) = runtime.error.clone() {
+                            child.colored_label(palette.accent_scratch, error);
+                        } else if !runtime.loaded {
+                            child
+                                .label("Загрузка заметки…")
+                                .on_hover_text("Чтение файла выполняется в Tokio worker");
+                        } else {
+                            match runtime.mode {
+                                CardMode::Preview => {
+                                    ScrollArea::vertical()
+                                        .id_salt(("lms-md-preview", node.id.as_str()))
+                                        .auto_shrink([false, false])
+                                        .show(&mut child, |ui| {
+                                            ui.style_mut().url_in_tooltip = true;
+                                            CommonMarkViewer::new().show(ui, cache, &runtime.text);
+                                        });
+                                }
+                                CardMode::Edit => {
+                                    if text_editor(&mut child, &mut runtime.text, true, body_rect) {
+                                        runtime.dirty = true;
+                                        outcome.changed_runtime_text = true;
+                                    }
                                 }
                             }
                         }
+                    } else if runtime.text.is_empty() {
+                        child.label("Файл");
+                    } else {
+                        child.label(runtime.text.chars().take(2000).collect::<String>());
                     }
-                } else if runtime.text.is_empty() {
-                    child.label("Файл");
-                } else {
-                    child.label(runtime.text.chars().take(2000).collect::<String>());
                 }
-            }
-            NodeType::Text => {
-                let text = node.text.get_or_insert_with(String::new);
-                if text_editor(&mut child, text, false, body_rect) {
-                    outcome.changed_node_text = true;
+                NodeType::Text => {
+                    let text = node.text.get_or_insert_with(String::new);
+                    if text_editor(&mut child, text, false, body_rect) {
+                        outcome.changed_node_text = true;
+                    }
                 }
-            }
             }
         }
     }
@@ -693,14 +706,8 @@ fn show_terminal(
                 if run_bg != background {
                     painter.rect_filled(
                         Rect::from_min_size(
-                            pos2(
-                                body_rect.left() + run_start as f32 * char_width,
-                                y,
-                            ),
-                            vec2(
-                                (col - run_start) as f32 * char_width,
-                                row_height,
-                            ),
+                            pos2(body_rect.left() + run_start as f32 * char_width, y),
+                            vec2((col - run_start) as f32 * char_width, row_height),
                         ),
                         0,
                         run_bg,
@@ -846,11 +853,7 @@ fn show_runner(
     outcome: &mut CardOutcome,
 ) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("$")
-                .monospace()
-                .color(palette.accent_runner),
-        );
+        ui.label(RichText::new("$").monospace().color(palette.accent_runner));
         let width = (ui.available_width() - 64.0).max(60.0);
         let command = ui.add(
             TextEdit::singleline(&mut runtime.runner.command)
@@ -873,7 +876,11 @@ fn show_runner(
     if runtime.runner.running {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(RichText::new("выполняется…").small().color(palette.text_weak));
+            ui.label(
+                RichText::new("выполняется…")
+                    .small()
+                    .color(palette.text_weak),
+            );
         });
     }
     if let Some(error) = &runtime.runner.error {

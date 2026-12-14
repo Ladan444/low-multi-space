@@ -137,11 +137,7 @@ pub struct CanvasNode {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "is_none")]
     pub background: Option<String>,
-    #[serde(
-        default,
-        rename = "backgroundStyle",
-        skip_serializing_if = "is_none"
-    )]
+    #[serde(default, rename = "backgroundStyle", skip_serializing_if = "is_none")]
     pub background_style: Option<String>,
     #[serde(default, rename = "lmsKind", skip_serializing_if = "is_none")]
     pub lms_kind: Option<LmsKind>,
@@ -578,14 +574,8 @@ mod tests {
         );
         scratch.color = Some("4".to_owned());
 
-        let mut note = CanvasNode::new_markdown(
-            note_id.clone(),
-            "План_MVP.md",
-            0.0,
-            -260.0,
-            420.0,
-            300.0,
-        );
+        let mut note =
+            CanvasNode::new_markdown(note_id.clone(), "План_MVP.md", 0.0, -260.0, 420.0, 300.0);
         note.color = Some("#4F8CFF".to_owned());
 
         let mut link = CanvasNode::new_link(
@@ -599,14 +589,7 @@ mod tests {
         link.extra
             .insert("customFlag".to_owned(), Value::Bool(true));
 
-        let group = CanvasNode::new_group(
-            group_id.clone(),
-            "MVP",
-            -500.0,
-            -340.0,
-            1320.0,
-            820.0,
-        );
+        let group = CanvasNode::new_group(group_id.clone(), "MVP", -500.0, -340.0, 1320.0, 820.0);
 
         let mut doc = CanvasFile {
             nodes: vec![scratch, note, link, group],
@@ -622,8 +605,10 @@ mod tests {
         edge.to_side = Some(NodeSide::Right);
         edge.label = Some("связано".to_owned());
         doc.edges.push(edge);
-        doc.extra
-            .insert("pluginData".to_owned(), Value::String("preserved".to_owned()));
+        doc.extra.insert(
+            "pluginData".to_owned(),
+            Value::String("preserved".to_owned()),
+        );
         doc
     }
 
@@ -643,10 +628,7 @@ mod tests {
         assert_eq!(json["nodes"][0]["x"], serde_json::json!(-420));
         assert_eq!(json["nodes"][2]["y"], serde_json::json!(40.5));
         assert_eq!(json["nodes"][0]["type"], serde_json::json!("text"));
-        assert_eq!(
-            json["nodes"][0]["lmsKind"],
-            serde_json::json!("scratchpad")
-        );
+        assert_eq!(json["nodes"][0]["lmsKind"], serde_json::json!("scratchpad"));
         assert_eq!(
             json["edges"][0],
             serde_json::json!({
@@ -689,7 +671,10 @@ mod tests {
             doc.nodes[0].extra.get("futureField"),
             Some(&serde_json::json!({"nested":[1,2,3]}))
         );
-        assert_eq!(doc.extra.get("schemaVersion"), Some(&serde_json::json!("1.1")));
+        assert_eq!(
+            doc.extra.get("schemaVersion"),
+            Some(&serde_json::json!("1.1"))
+        );
         let reserialized = serde_json::to_string(&doc).expect("serialize");
         let back: CanvasFile = serde_json::from_str(&reserialized).expect("reparse");
         assert_eq!(doc, back);
@@ -699,7 +684,14 @@ mod tests {
     fn validation_catches_broken_documents() {
         let id = NodeId::new("n1").expect("id");
         let mut doc = CanvasFile {
-            nodes: vec![CanvasNode::new_text(id.clone(), 0.0, 0.0, 100.0, 100.0, "a")],
+            nodes: vec![CanvasNode::new_text(
+                id.clone(),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+                "a",
+            )],
             ..CanvasFile::default()
         };
         doc.nodes.push(CanvasNode::new_text(
@@ -761,14 +753,8 @@ mod tests {
     #[test]
     fn terminal_and_runner_nodes_are_valid_json_canvas() {
         let mut doc = CanvasFile::default();
-        let terminal = CanvasNode::new_terminal(
-            NodeId::new("term").expect("id"),
-            "",
-            0.0,
-            0.0,
-            600.0,
-            400.0,
-        );
+        let terminal =
+            CanvasNode::new_terminal(NodeId::new("term").expect("id"), "", 0.0, 0.0, 600.0, 400.0);
         let runner = CanvasNode::new_runner(
             NodeId::new("runner").expect("id"),
             "cargo test",

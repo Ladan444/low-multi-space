@@ -347,8 +347,7 @@ fn spawn_request(
             CoreRequest::TerminalInput { id, bytes } => {
                 let session = terminal_session(&terminals, &id);
                 if let Some(session) = session {
-                    let result =
-                        tokio::task::spawn_blocking(move || session.write(&bytes)).await;
+                    let result = tokio::task::spawn_blocking(move || session.write(&bytes)).await;
                     if let Ok(Err(error)) = result {
                         send_event(
                             &events,
@@ -364,8 +363,8 @@ fn spawn_request(
             CoreRequest::TerminalResize { id, cols, rows } => {
                 let session = terminal_session(&terminals, &id);
                 if let Some(session) = session {
-                    let result = tokio::task::spawn_blocking(move || session.resize(cols, rows))
-                        .await;
+                    let result =
+                        tokio::task::spawn_blocking(move || session.resize(cols, rows)).await;
                     if let Ok(Err(error)) = result {
                         send_event(
                             &events,
@@ -385,10 +384,7 @@ fn spawn_request(
                 }
             }
             CoreRequest::TerminalClose { id } => {
-                let session = terminals
-                    .lock()
-                    .ok()
-                    .and_then(|mut map| map.remove(&id));
+                let session = terminals.lock().ok().and_then(|mut map| map.remove(&id));
                 if let Some(session) = session {
                     let _ = tokio::task::spawn_blocking(move || drop(session)).await;
                 }
@@ -404,10 +400,9 @@ fn spawn_request(
             }
             other => {
                 let context = request_label(&other);
-                let result = tokio::task::spawn_blocking(move || {
-                    execute(other, &registry, &index_cache)
-                })
-                .await;
+                let result =
+                    tokio::task::spawn_blocking(move || execute(other, &registry, &index_cache))
+                        .await;
                 let event = match result {
                     Ok(event) => event,
                     Err(error) => CoreEvent::Failed {
@@ -431,10 +426,7 @@ fn terminal_session(
     terminals: &Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
     id: &NodeId,
 ) -> Option<Arc<TerminalSession>> {
-    terminals
-        .lock()
-        .ok()
-        .and_then(|map| map.get(id).cloned())
+    terminals.lock().ok().and_then(|map| map.get(id).cloned())
 }
 
 async fn spawn_terminal_session(
@@ -453,6 +445,8 @@ async fn spawn_terminal_session(
     let sink_repaint = repaint.clone();
     let sink_id = id.clone();
     let sink: TerminalEventSink = Arc::new(move |event| {
+        // Invoked on the PTY reader/wait threads. `send_event` performs the
+        // non-blocking channel send and `request_repaint()`.
         let core_event = match event {
             TerminalEvent::Snapshot(snapshot) => CoreEvent::TerminalSnapshot {
                 id: sink_id.clone(),
@@ -630,22 +624,24 @@ fn execute(
                 message,
             },
         },
-        CoreRequest::WriteNote { root, rel, text } => match write_note(&root, &rel, &text, registry)
-        {
-            Ok(bytes) => CoreEvent::NoteSaved { rel, bytes },
-            Err(message) => CoreEvent::Failed {
-                context: format!("write note {rel}"),
-                message,
-            },
-        },
-        CoreRequest::WriteScratchpad { root, text } => match write_scratchpad(&root, &text, registry)
-        {
-            Ok(bytes) => CoreEvent::ScratchpadSaved { bytes },
-            Err(message) => CoreEvent::Failed {
-                context: "write scratchpad".to_owned(),
-                message,
-            },
-        },
+        CoreRequest::WriteNote { root, rel, text } => {
+            match write_note(&root, &rel, &text, registry) {
+                Ok(bytes) => CoreEvent::NoteSaved { rel, bytes },
+                Err(message) => CoreEvent::Failed {
+                    context: format!("write note {rel}"),
+                    message,
+                },
+            }
+        }
+        CoreRequest::WriteScratchpad { root, text } => {
+            match write_scratchpad(&root, &text, registry) {
+                Ok(bytes) => CoreEvent::ScratchpadSaved { bytes },
+                Err(message) => CoreEvent::Failed {
+                    context: "write scratchpad".to_owned(),
+                    message,
+                },
+            }
+        }
         CoreRequest::Search {
             root,
             query,
@@ -759,10 +755,7 @@ struct AgentEntry {
     command: String,
 }
 
-fn load_agents(
-    root: &Path,
-    warnings: &mut Vec<String>,
-) -> (Vec<AgentPreset>, Option<String>) {
+fn load_agents(root: &Path, warnings: &mut Vec<String>) -> (Vec<AgentPreset>, Option<String>) {
     let path = root.join(".low-multi-space").join("agents.toml");
     match std::fs::read_to_string(&path) {
         Ok(content) => agent_presets_from_toml(Some(&content), warnings),
@@ -889,9 +882,8 @@ fn cached_index(
             }
         }
     }
-    let index = Arc::new(
-        VaultIndex::load_or_build(root).map_err(|error| format!("index: {error}"))?,
-    );
+    let index =
+        Arc::new(VaultIndex::load_or_build(root).map_err(|error| format!("index: {error}"))?);
     store_index(index_cache, root, Arc::clone(&index));
     Ok(index)
 }
@@ -922,8 +914,7 @@ fn refresh_index(
     index_cache: &Mutex<Option<CachedIndex>>,
     _ticket: u64,
 ) -> Result<(Vec<lms_vault::IndexEntry>, Vec<String>), String> {
-    let (index, warnings) =
-        VaultIndex::build(root).map_err(|error| format!("index: {error}"))?;
+    let (index, warnings) = VaultIndex::build(root).map_err(|error| format!("index: {error}"))?;
     let index = Arc::new(index);
     let _ = index.save(root);
     store_index(index_cache, root, Arc::clone(&index));
@@ -1022,37 +1013,53 @@ command = "local-agent"
 
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut spawned = false;
+        let mut spawned_at: Option<Instant> = None;
+        let mut input_sent = false;
         let mut saw_output = false;
-        while Instant::now() < deadline && !saw_output {
+        let mut terminal_error: Option<String> = None;
+        while Instant::now() < deadline && !saw_output && terminal_error.is_none() {
             for event in bridge.drain() {
                 match event {
                     CoreEvent::TerminalSpawned { id, .. } if id == terminal_id => {
                         spawned = true;
+                        spawned_at = Some(Instant::now());
                     }
                     CoreEvent::TerminalSnapshot { id, snapshot } if id == terminal_id => {
-                        if spawned && snapshot.plain_text().contains("PS ") {
-                            let _ = bridge.send(CoreRequest::TerminalInput {
-                                id: terminal_id.clone(),
-                                bytes: b"echo lms-terminal\r\n".to_vec(),
-                            });
-                        }
                         if snapshot.plain_text().contains("lms-terminal") {
                             saw_output = true;
                         }
                     }
                     CoreEvent::TerminalError { message, .. } => {
-                        panic!("terminal error: {message}");
+                        terminal_error = Some(message);
                     }
                     _ => {}
                 }
             }
+            if spawned && !input_sent {
+                if let Some(spawned_at) = spawned_at {
+                    if spawned_at.elapsed() >= Duration::from_millis(300) {
+                        if bridge
+                            .send(CoreRequest::TerminalInput {
+                                id: terminal_id.clone(),
+                                bytes: b"echo lms-terminal\r\n".to_vec(),
+                            })
+                            .is_ok()
+                        {
+                            input_sent = true;
+                        }
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(40));
         }
+        assert!(
+            terminal_error.is_none(),
+            "terminal error: {:?}",
+            terminal_error
+        );
         assert!(spawned, "terminal was not spawned");
         assert!(saw_output, "terminal did not echo marker");
-        bridge.send(CoreRequest::TerminalClose {
-            id: terminal_id,
-        });
+        bridge.send(CoreRequest::TerminalClose { id: terminal_id });
 
         let runner_id = NodeId::new("runner").expect("id");
         let spec = RunnerSpec::shell("echo lms-runner").cwd(std::env::temp_dir());
@@ -1144,6 +1151,11 @@ command = "local-agent"
         assert!(wait_for(&bridge, Duration::from_secs(5), |event| {
             matches!(event, CoreEvent::IndexRefreshed { ticket: 3, entries, .. } if entries.len() == 2)
         }));
-        assert!(dir.path().join(".low-multi-space").join("index.json").exists());
+        assert!(
+            dir.path()
+                .join(".low-multi-space")
+                .join("index.json")
+                .exists()
+        );
     }
 }

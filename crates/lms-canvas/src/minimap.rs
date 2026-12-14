@@ -24,7 +24,10 @@ pub fn rect_for(canvas: Rect, enabled: bool) -> Option<Rect> {
     let width = (canvas.width() * 0.18).clamp(180.0, 260.0);
     let height = width * 0.62;
     Some(Rect::from_min_size(
-        pos2(canvas.right() - width - MARGIN, canvas.bottom() - height - MARGIN),
+        pos2(
+            canvas.right() - width - MARGIN,
+            canvas.bottom() - height - MARGIN,
+        ),
         vec2(width, height),
     ))
 }
@@ -122,11 +125,7 @@ pub fn show(
         } else {
             palette.minimap_node
         };
-        painter.rect_filled(
-            mapped.intersect(inner),
-            CornerRadius::same(1),
-            color,
-        );
+        painter.rect_filled(mapped.intersect(inner), CornerRadius::same(1), color);
     }
 
     let view_min = world_to_map(world, inner, view.min);
@@ -160,7 +159,13 @@ pub fn show(
 }
 
 /// Camera center targeted by a minimap pointer position.
-pub fn target_center(map_rect: Rect, doc: &CanvasFile, camera: &Camera, viewport: Rect, pointer: Pos2) -> WorldPos {
+pub fn target_center(
+    map_rect: Rect,
+    doc: &CanvasFile,
+    camera: &Camera,
+    viewport: Rect,
+    pointer: Pos2,
+) -> WorldPos {
     let inner = map_rect.shrink(6.0);
     let view = camera.visible_world(viewport);
     let world = padded_world(doc.bounds().unwrap_or(view), inner);

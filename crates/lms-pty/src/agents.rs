@@ -18,11 +18,7 @@ impl AgentPreset {
     }
 
     pub fn defaults() -> Vec<Self> {
-        let custom = if cfg!(windows) {
-            "pwsh -NoLogo"
-        } else {
-            "sh"
-        };
+        let custom = if cfg!(windows) { "pwsh -NoLogo" } else { "sh" };
         vec![
             Self::new("Default Shell", ""),
             Self::new("Claude Code", "claude"),

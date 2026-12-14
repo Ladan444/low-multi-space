@@ -22,8 +22,7 @@ use crate::minimap;
 use crate::palette::Palette;
 
 const HEADER_WORLD: f32 = 30.0;
-const AUTOSAVE_HINT: &str =
-    "ЛКМ — панорама · Shift+ЛКМ — рамка · Колесо — зум к курсору · 2×ЛКМ — карточка · Alt+S — блокнот";
+const AUTOSAVE_HINT: &str = "ЛКМ — панорама · Shift+ЛКМ — рамка · Колесо — зум к курсору · 2×ЛКМ — карточка · Alt+S — блокнот";
 
 /// Requests produced by terminal/runner cards; consumed by the app core.
 #[derive(Debug, Clone)]
@@ -82,10 +81,7 @@ struct Highlight {
 #[derive(Debug, Clone, Copy)]
 enum BgDrag {
     Pan,
-    Marquee {
-        start: WorldPos,
-        additive: bool,
-    },
+    Marquee { start: WorldPos, additive: bool },
 }
 
 /// Everything the canvas needs to render and edit the workspace.
@@ -199,11 +195,7 @@ impl CanvasState {
         self.add_terminal_card_with_command(at, "")
     }
 
-    pub fn add_terminal_card_with_command(
-        &mut self,
-        at: WorldPos,
-        command: &str,
-    ) -> NodeId {
+    pub fn add_terminal_card_with_command(&mut self, at: WorldPos, command: &str) -> NodeId {
         let node = CanvasNode::new_terminal(
             NodeId::new_random(),
             command,
@@ -381,14 +373,8 @@ impl CanvasState {
             .bounds()
             .map(|bounds| WorldPos::new(bounds.min.x - 380.0, bounds.min.y))
             .unwrap_or_else(|| WorldPos::new(-420.0, -260.0));
-        let node = CanvasNode::new_scratchpad(
-            NodeId::new_random(),
-            anchor.x,
-            anchor.y,
-            340.0,
-            320.0,
-            "",
-        );
+        let node =
+            CanvasNode::new_scratchpad(NodeId::new_random(), anchor.x, anchor.y, 340.0, 320.0, "");
         self.add_card(node, false)
     }
 
@@ -415,7 +401,9 @@ impl CanvasState {
     }
 
     pub fn scratchpad_text_mut(&mut self) -> Option<&mut String> {
-        self.doc.scratchpad_mut().and_then(|node| node.text.as_mut())
+        self.doc
+            .scratchpad_mut()
+            .and_then(|node| node.text.as_mut())
     }
 
     pub fn mark_dirty(&mut self) {
@@ -442,9 +430,11 @@ impl CanvasState {
         for id in &ids {
             if let Some(node) = self.doc.node(id) {
                 if node.is_terminal() {
-                    self.requests.push(CanvasRequest::TerminalClose { id: id.clone() });
+                    self.requests
+                        .push(CanvasRequest::TerminalClose { id: id.clone() });
                 } else if node.is_runner() {
-                    self.requests.push(CanvasRequest::RunnerStop { id: id.clone() });
+                    self.requests
+                        .push(CanvasRequest::RunnerStop { id: id.clone() });
                 }
             }
             if self.terminal_focus.as_ref() == Some(id) {
@@ -550,11 +540,16 @@ impl CanvasState {
 
     pub fn node_at_screen(&self, pos: Pos2, viewport: Rect) -> Option<NodeId> {
         for node in self.doc.nodes.iter().rev() {
-            let rect = self.camera.world_to_screen_rect(node.world_rect(), viewport);
+            let rect = self
+                .camera
+                .world_to_screen_rect(node.world_rect(), viewport);
             if node.node_type == NodeType::Group {
                 let header = Rect::from_min_size(
                     rect.min,
-                    vec2(rect.width(), (HEADER_WORLD * self.camera.zoom()).clamp(18.0, 84.0)),
+                    vec2(
+                        rect.width(),
+                        (HEADER_WORLD * self.camera.zoom()).clamp(18.0, 84.0),
+                    ),
                 );
                 if header.contains(pos) {
                     return Some(node.id.clone());
@@ -617,8 +612,7 @@ impl CanvasState {
         let primary_pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
         let double_clicked = ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary));
         let middle_down = ctx.input(|i| i.pointer.middle_down());
-        let space_down =
-            ctx.input(|i| i.key_down(Key::Space)) && self.terminal_focus.is_none();
+        let space_down = ctx.input(|i| i.key_down(Key::Space)) && self.terminal_focus.is_none();
         let shift = ctx.input(|i| i.modifiers.shift);
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         let pointer_delta = ctx.input(|i| i.pointer.delta());
@@ -630,8 +624,7 @@ impl CanvasState {
         let over_minimap = pointer
             .zip(minimap_rect)
             .is_some_and(|(p, map)| map.contains(p));
-        let over_card = pointer
-            .is_some_and(|p| self.node_at_screen(p, rect).is_some());
+        let over_card = pointer.is_some_and(|p| self.node_at_screen(p, rect).is_some());
         let lod = Lod::from_zoom(self.camera.zoom());
 
         if self.terminal_focus.is_some()
@@ -848,9 +841,8 @@ impl CanvasState {
                                 rows,
                             });
                         } else if runtime.terminal.spawn_requested {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(
-                                160,
-                            ));
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(160));
                         }
                     }
                 }
@@ -934,7 +926,8 @@ impl CanvasState {
                 }
                 if outcome.runner_stop {
                     runtime.runner.running = false;
-                    self.requests.push(CanvasRequest::RunnerStop { id: id.clone() });
+                    self.requests
+                        .push(CanvasRequest::RunnerStop { id: id.clone() });
                 }
                 if outcome.runner_command_changed {
                     runner_command_update = Some((id.clone(), runtime.runner.command.clone()));
@@ -1002,10 +995,8 @@ impl CanvasState {
             } else {
                 let bytes = collect_terminal_input(&ctx);
                 if !bytes.is_empty() {
-                    self.requests.push(CanvasRequest::TerminalInput {
-                        id: focus,
-                        bytes,
-                    });
+                    self.requests
+                        .push(CanvasRequest::TerminalInput { id: focus, bytes });
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
@@ -1041,13 +1032,7 @@ impl CanvasState {
             );
             if response.clicked() || response.dragged() {
                 if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                    let target = minimap::target_center(
-                        map_rect,
-                        &self.doc,
-                        &self.camera,
-                        rect,
-                        p,
-                    );
+                    let target = minimap::target_center(map_rect, &self.doc, &self.camera, rect, p);
                     if response.dragged() {
                         self.camera.set_center_immediate(target);
                     } else {
@@ -1092,9 +1077,10 @@ impl CanvasState {
 
     /// Screen rectangle of a node (used by the Spotlight radar).
     pub fn node_screen_rect(&self, id: &NodeId, viewport: Rect) -> Option<Rect> {
-        self.doc
-            .node(id)
-            .map(|node| self.camera.world_to_screen_rect(node.world_rect(), viewport))
+        self.doc.node(id).map(|node| {
+            self.camera
+                .world_to_screen_rect(node.world_rect(), viewport)
+        })
     }
 
     pub fn markdown_kind_label(node: &CanvasNode) -> &'static str {
@@ -1231,7 +1217,9 @@ mod tests {
         for zoom in [0.2_f32, 0.6, 1.0, 2.2] {
             state.camera.set_zoom_immediate(zoom);
             let mut stats = CanvasStats::default();
-            egui::__run_test_ui(|ui| { stats = state.ui(ui); });
+            egui::__run_test_ui(|ui| {
+                stats = state.ui(ui);
+            });
             assert_eq!(stats.total_nodes, 4);
             assert!(stats.visible_nodes >= 1, "zoom {zoom}");
             assert!((stats.zoom - zoom).abs() < 1e-3);
@@ -1256,10 +1244,11 @@ mod tests {
         assert_eq!(stats.total_nodes, 2);
         assert!(stats.visible_nodes >= 1);
         let requests = state.take_requests();
-        assert!(requests.iter().any(|request| matches!(
-            request,
-            CanvasRequest::TerminalSpawn { .. }
-        )));
+        assert!(
+            requests
+                .iter()
+                .any(|request| matches!(request, CanvasRequest::TerminalSpawn { .. }))
+        );
         assert!(state.doc.node(&runner).is_some());
         assert!(!state.terminal_focused());
 
@@ -1270,10 +1259,12 @@ mod tests {
         egui::__run_test_ui(|ui| {
             let _ = state.ui(ui);
         });
-        assert!(!state
-            .take_requests()
-            .iter()
-            .any(|request| matches!(request, CanvasRequest::TerminalSpawn { .. })));
+        assert!(
+            !state
+                .take_requests()
+                .iter()
+                .any(|request| matches!(request, CanvasRequest::TerminalSpawn { .. }))
+        );
     }
 
     #[test]
@@ -1318,7 +1309,10 @@ mod tests {
             bytes = collect_terminal_input(&ctx);
         });
         output.textures_delta.clear();
-        assert_eq!(bytes, b"\xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\r\x03");
+        assert_eq!(
+            bytes,
+            b"\xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\r\x03"
+        );
     }
 
     #[test]
@@ -1402,7 +1396,9 @@ mod tests {
         state.camera.set_zoom_immediate(1.0);
         state.camera.set_center_immediate(WorldPos::ZERO);
         let mut stats = CanvasStats::default();
-        egui::__run_test_ui(|ui| { stats = state.ui(ui); });
+        egui::__run_test_ui(|ui| {
+            stats = state.ui(ui);
+        });
         assert!(stats.visible_nodes < stats.total_nodes, "{stats:?}");
     }
 

@@ -63,10 +63,7 @@ pub fn paint(painter: &Painter, rect: Rect, camera: &Camera, palette: &Palette) 
         while x <= visible.max.x && guard < 512 {
             let sx = camera.world_to_screen(WorldPos::new(x, 0.0), rect).x;
             painter.line_segment(
-                [
-                    egui::pos2(sx, rect.top()),
-                    egui::pos2(sx, rect.bottom()),
-                ],
+                [egui::pos2(sx, rect.top()), egui::pos2(sx, rect.bottom())],
                 Stroke::new(1.0, palette.grid_major),
             );
             x += major;
@@ -77,10 +74,7 @@ pub fn paint(painter: &Painter, rect: Rect, camera: &Camera, palette: &Palette) 
         while y <= visible.max.y && guard < 512 {
             let sy = camera.world_to_screen(WorldPos::new(0.0, y), rect).y;
             painter.line_segment(
-                [
-                    egui::pos2(rect.left(), sy),
-                    egui::pos2(rect.right(), sy),
-                ],
+                [egui::pos2(rect.left(), sy), egui::pos2(rect.right(), sy)],
                 Stroke::new(1.0, palette.grid_line),
             );
             y += major;

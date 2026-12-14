@@ -12,9 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
-use alacritty_terminal::event::{
-    Event as AlacrittyEvent, EventListener, OnResize, WindowSize,
-};
+use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener, OnResize, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::Config;
 use alacritty_terminal::term::cell::Flags;
@@ -457,20 +455,13 @@ impl TerminalModel {
 
         let cursor_row = content.cursor.point.line.0 + offset;
         let cursor_col = content.cursor.point.column.0;
-        let cursor = if cursor_row >= 0
-            && (cursor_row as usize) < rows
-            && cursor_col < cols
-        {
+        let cursor = if cursor_row >= 0 && (cursor_row as usize) < rows && cursor_col < cols {
             Some((cursor_row as usize, cursor_col))
         } else {
             None
         };
 
-        let title = self
-            .title
-            .lock()
-            .ok()
-            .and_then(|title| title.clone());
+        let title = self.title.lock().ok().and_then(|title| title.clone());
 
         TerminalSnapshot {
             cols,
@@ -681,9 +672,11 @@ fn spawn_reader_thread(
                         }
                     }
                     let exit_code = match guard.next_child_event() {
-                        Some(ChildEvent::Exited(status)) => {
-                            Some(status.and_then(|status| status.code()).map(|code| code as u32))
-                        }
+                        Some(ChildEvent::Exited(status)) => Some(
+                            status
+                                .and_then(|status| status.code())
+                                .map(|code| code as u32),
+                        ),
                         _ => None,
                     };
                     (read_count, exit_code)

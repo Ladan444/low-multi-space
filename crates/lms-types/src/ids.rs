@@ -99,7 +99,10 @@ mod tests {
     fn rejects_invalid_ids() {
         assert_eq!(NodeId::new("  "), Err(IdError::Empty));
         assert_eq!(NodeId::new("a\0b"), Err(IdError::ControlCharacters));
-        assert_eq!(NodeId::new("x".repeat(MAX_ID_LEN + 1)), Err(IdError::TooLong));
+        assert_eq!(
+            NodeId::new("x".repeat(MAX_ID_LEN + 1)),
+            Err(IdError::TooLong)
+        );
     }
 
     #[test]

@@ -20,9 +20,13 @@ use crate::{Result, VaultError, WriteSuppressionRegistry};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatcherSignal {
     /// One or more files changed outside this process.
-    External { rel_paths: Vec<String> },
+    External {
+        rel_paths: Vec<String>,
+    },
     /// Only writes from this process were observed.
-    Internal { count: usize },
+    Internal {
+        count: usize,
+    },
     Error(String),
 }
 
@@ -34,10 +38,7 @@ pub struct VaultWatcher {
 }
 
 impl VaultWatcher {
-    pub fn start(
-        root: impl AsRef<Path>,
-        registry: Arc<WriteSuppressionRegistry>,
-    ) -> Result<Self> {
+    pub fn start(root: impl AsRef<Path>, registry: Arc<WriteSuppressionRegistry>) -> Result<Self> {
         let root = root
             .as_ref()
             .canonicalize()
@@ -119,11 +120,7 @@ enum PathClass {
     External(String),
 }
 
-fn classify_path(
-    root: &Path,
-    path: &Path,
-    registry: &WriteSuppressionRegistry,
-) -> PathClass {
+fn classify_path(root: &Path, path: &Path, registry: &WriteSuppressionRegistry) -> PathClass {
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -198,8 +195,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = Arc::new(WriteSuppressionRegistry::new());
-        let watcher =
-            VaultWatcher::start(dir.path(), Arc::clone(&registry)).expect("watcher");
+        let watcher = VaultWatcher::start(dir.path(), Arc::clone(&registry)).expect("watcher");
         std::thread::sleep(Duration::from_millis(200));
 
         std::fs::write(dir.path().join("external.md"), "# external").expect("write");

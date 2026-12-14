@@ -310,8 +310,7 @@ impl LmsApp {
                     if revision == self.revision {
                         self.saving = false;
                         self.last_saved_at = Some(Instant::now());
-                        self.status =
-                            format!("workspace.canvas · {:.1} КБ", bytes as f32 / 1024.0);
+                        self.status = format!("workspace.canvas · {:.1} КБ", bytes as f32 / 1024.0);
                     }
                 }
                 CoreEvent::NoteSaved { rel, bytes } => {
@@ -339,8 +338,7 @@ impl LmsApp {
                         .position(|(pending, _)| pending == &id)
                     {
                         let (_, bytes) = self.pending_terminal_input.remove(index);
-                        self.core
-                            .send(CoreRequest::TerminalInput { id, bytes });
+                        self.core.send(CoreRequest::TerminalInput { id, bytes });
                     }
                 }
                 CoreEvent::TerminalExited { id, code } => {
@@ -499,8 +497,11 @@ impl LmsApp {
 
         match canvas {
             Some(doc) => {
-                let rels: Vec<String> =
-                    doc.nodes.iter().filter_map(|node| node.file.clone()).collect();
+                let rels: Vec<String> = doc
+                    .nodes
+                    .iter()
+                    .filter_map(|node| node.file.clone())
+                    .collect();
                 self.state.set_doc(doc);
                 self.state.ensure_scratchpad();
                 if let Some(scratchpad) = scratchpad {
@@ -521,8 +522,10 @@ impl LmsApp {
                     .filter(|rel| !loaded.contains(rel.as_str()))
                     .collect();
                 if !missing.is_empty() {
-                    self.core
-                        .send(CoreRequest::ReadNotes { root: root.clone(), rels: missing });
+                    self.core.send(CoreRequest::ReadNotes {
+                        root: root.clone(),
+                        rels: missing,
+                    });
                 }
                 self.status = "workspace.canvas загружен".to_owned();
             }
@@ -550,7 +553,8 @@ impl LmsApp {
         let spawned = std::thread::Builder::new()
             .name("lms-watcher-boot".to_owned())
             .spawn(move || {
-                let result = VaultWatcher::start(&root, registry).map_err(|error| error.to_string());
+                let result =
+                    VaultWatcher::start(&root, registry).map_err(|error| error.to_string());
                 let _ = sender.send(result);
             });
         match spawned {
@@ -577,8 +581,7 @@ impl LmsApp {
         if !self.workspace_loaded {
             return;
         }
-        let ctrl_space =
-            ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space));
+        let ctrl_space = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space));
         let ctrl_k = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
         if ctrl_space || ctrl_k {
             if self.spotlight.open {
@@ -701,10 +704,9 @@ impl LmsApp {
         let tab = self.spotlight.tab;
 
         let want_tags = mode == Some('#') || (mode.is_none() && tab == SpotlightTab::Tags);
-        let want_commands =
-            mode == Some('>') || (mode.is_none() && tab == SpotlightTab::Commands);
-        let want_canvas =
-            mode == Some('@') || (mode.is_none() && matches!(tab, SpotlightTab::All | SpotlightTab::Canvas));
+        let want_commands = mode == Some('>') || (mode.is_none() && tab == SpotlightTab::Commands);
+        let want_canvas = mode == Some('@')
+            || (mode.is_none() && matches!(tab, SpotlightTab::All | SpotlightTab::Canvas));
         let want_notes = mode.is_none() && matches!(tab, SpotlightTab::All | SpotlightTab::Notes);
 
         let mut items = Vec::new();
@@ -771,7 +773,12 @@ impl LmsApp {
                     snippet: if entry.tags.is_empty() {
                         entry.rel_path.clone()
                     } else {
-                        entry.tags.iter().map(|tag| format!("#{tag}")).collect::<Vec<_>>().join(" · ")
+                        entry
+                            .tags
+                            .iter()
+                            .map(|tag| format!("#{tag}"))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
                     },
                     preview: String::new(),
                     tags: entry.tags.clone(),
@@ -992,8 +999,11 @@ impl LmsApp {
             return;
         }
         for (rel, text) in notes {
-            self.core
-                .send(CoreRequest::WriteNote { root: root.clone(), rel, text });
+            self.core.send(CoreRequest::WriteNote {
+                root: root.clone(),
+                rel,
+                text,
+            });
         }
     }
 
@@ -1002,8 +1012,10 @@ impl LmsApp {
             return;
         };
         let text = self.state.scratchpad_text().to_owned();
-        self.core
-            .send(CoreRequest::WriteScratchpad { root, text: text.clone() });
+        self.core.send(CoreRequest::WriteScratchpad {
+            root,
+            text: text.clone(),
+        });
         self.last_scratch_text = text;
         self.scratch_dirty_since = None;
         self.scratch_saving = true;
@@ -1030,8 +1042,7 @@ impl LmsApp {
                     rows,
                 } => {
                     let spec = terminal_spec(&command, cols, rows, root.clone());
-                    self.core
-                        .send(CoreRequest::SpawnTerminal { id, spec });
+                    self.core.send(CoreRequest::SpawnTerminal { id, spec });
                 }
                 CanvasRequest::TerminalInput { id, bytes } => {
                     self.core.send(CoreRequest::TerminalInput { id, bytes });
@@ -1041,18 +1052,15 @@ impl LmsApp {
                         .send(CoreRequest::TerminalResize { id, cols, rows });
                 }
                 CanvasRequest::TerminalScroll { id, delta } => {
-                    self.core
-                        .send(CoreRequest::TerminalScroll { id, delta });
+                    self.core.send(CoreRequest::TerminalScroll { id, delta });
                 }
                 CanvasRequest::TerminalClose { id } => {
                     self.core.send(CoreRequest::TerminalClose { id });
                 }
                 CanvasRequest::RunnerRun { id, command } => {
                     let Some(root) = root.clone() else {
-                        self.state.set_runner_error(
-                            &id,
-                            "vault не открыт: нет рабочей директории",
-                        );
+                        self.state
+                            .set_runner_error(&id, "vault не открыт: нет рабочей директории");
                         continue;
                     };
                     self.state.set_runner_started(&id);
@@ -1063,8 +1071,7 @@ impl LmsApp {
                         .cwd(root)
                         .timeout(std::time::Duration::from_secs(300))
                         .with_lms_context(&context);
-                    self.core
-                        .send(CoreRequest::RunHeadless { id, spec });
+                    self.core.send(CoreRequest::RunHeadless { id, spec });
                 }
                 CanvasRequest::RunnerStop { id } => {
                     self.core.send(CoreRequest::CancelHeadless { id });
@@ -1085,8 +1092,10 @@ impl LmsApp {
         let bytes = payload.into_bytes();
 
         if let Some(terminal) = self.state.terminal_focus_id() {
-            self.core
-                .send(CoreRequest::TerminalInput { id: terminal, bytes });
+            self.core.send(CoreRequest::TerminalInput {
+                id: terminal,
+                bytes,
+            });
             self.status = format!("Send to Terminal · {source}");
             return;
         }
@@ -1106,9 +1115,11 @@ impl LmsApp {
                     .agents
                     .iter()
                     .find(|preset| {
-                        !preset.command.trim().is_empty()
+                        let program = preset.command.split_whitespace().next().unwrap_or("");
+                        !program.is_empty()
                             && preset.name != "Default Shell"
                             && preset.name != "Custom Command"
+                            && lms_pty::find_on_path(program).is_some()
                     })
                     .cloned()
             })
@@ -1182,7 +1193,11 @@ impl LmsApp {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| self.requested_root.display().to_string());
-            ui.label(RichText::new(vault).small().color(self.state.palette.text_weak));
+            ui.label(
+                RichText::new(vault)
+                    .small()
+                    .color(self.state.palette.text_weak),
+            );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -1244,14 +1259,14 @@ impl LmsApp {
         let palette = self.state.palette;
         ui.horizontal(|ui| {
             let (label, color) = if let Some(error) = &self.error {
-                (
-                    format!("Ошибка: {error}"),
-                    Color32::from_rgb(255, 107, 107),
-                )
+                (format!("Ошибка: {error}"), Color32::from_rgb(255, 107, 107))
             } else if self.saving {
                 ("Сохранение…".to_owned(), palette.text_weak)
             } else if self.state.dirty {
-                ("Изменено · автосохранение".to_owned(), palette.accent_scratch)
+                (
+                    "Изменено · автосохранение".to_owned(),
+                    palette.accent_scratch,
+                )
             } else if let Some(saved) = self.last_saved_at {
                 (
                     format!("Сохранено {:.0} с назад", saved.elapsed().as_secs_f32()),
@@ -1358,9 +1373,13 @@ impl LmsApp {
                 promote = true;
             }
             ui.label(
-                RichText::new(format!("{} символов · {} строк", text.chars().count(), lines))
-                    .small()
-                    .color(palette.text_faint),
+                RichText::new(format!(
+                    "{} символов · {} строк",
+                    text.chars().count(),
+                    lines
+                ))
+                .small()
+                .color(palette.text_faint),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, color) = if self.scratch_saving {
@@ -1394,7 +1413,11 @@ impl LmsApp {
                 if ui.small_button("×").clicked() {
                     *close_requested = true;
                 }
-                if ui.small_button("⟳").on_hover_text("Переиндексировать").clicked() {
+                if ui
+                    .small_button("⟳")
+                    .on_hover_text("Переиндексировать")
+                    .clicked()
+                {
                     self.request_index_refresh();
                 }
             });
@@ -1409,7 +1432,11 @@ impl LmsApp {
         if self.index_entries.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("Индексация vault…").small().color(palette.text_weak));
+                ui.label(
+                    RichText::new("Индексация vault…")
+                        .small()
+                        .color(palette.text_weak),
+                );
             });
             return;
         }
@@ -1441,40 +1468,42 @@ impl LmsApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (dir, entries) in groups {
-                    egui::CollapsingHeader::new(RichText::new(dir).small().color(palette.text_weak))
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for entry in entries {
-                                let is_selected = selected.as_deref() == Some(entry.rel_path.as_str());
-                                let response = ui.selectable_label(
-                                    is_selected,
-                                    RichText::new(&entry.title).color(palette.text),
-                                );
-                                let response = response.on_hover_text(format!(
-                                    "{}\n#{}",
-                                    entry.rel_path,
-                                    entry.tags.join(" #")
-                                ));
-                                if response.clicked() {
-                                    selected = Some(entry.rel_path.clone());
-                                    self.open_note(&entry.rel_path);
-                                }
-                                if !entry.tags.is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            entry
-                                                .tags
-                                                .iter()
-                                                .map(|tag| format!("#{tag}"))
-                                                .collect::<Vec<_>>()
-                                                .join(" "),
-                                        )
-                                        .small()
-                                        .color(palette.text_faint),
-                                    );
-                                }
+                    egui::CollapsingHeader::new(
+                        RichText::new(dir).small().color(palette.text_weak),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for entry in entries {
+                            let is_selected = selected.as_deref() == Some(entry.rel_path.as_str());
+                            let response = ui.selectable_label(
+                                is_selected,
+                                RichText::new(&entry.title).color(palette.text),
+                            );
+                            let response = response.on_hover_text(format!(
+                                "{}\n#{}",
+                                entry.rel_path,
+                                entry.tags.join(" #")
+                            ));
+                            if response.clicked() {
+                                selected = Some(entry.rel_path.clone());
+                                self.open_note(&entry.rel_path);
                             }
-                        });
+                            if !entry.tags.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        entry
+                                            .tags
+                                            .iter()
+                                            .map(|tag| format!("#{tag}"))
+                                            .collect::<Vec<_>>()
+                                            .join(" "),
+                                    )
+                                    .small()
+                                    .color(palette.text_faint),
+                                );
+                            }
+                        }
+                    });
                 }
             });
         self.vault_selected = selected;
@@ -1503,9 +1532,7 @@ impl LmsApp {
                         ui.set_max_height(560.0);
 
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("⌕").size(20.0).color(palette.accent),
-                            );
+                            ui.label(RichText::new("⌕").size(20.0).color(palette.accent));
                             let response = ui.add(
                                 TextEdit::singleline(&mut self.spotlight.query)
                                     .hint_text(
@@ -1731,10 +1758,7 @@ impl LmsApp {
                         .max_height(120.0)
                         .show(ui, |ui| {
                             for backlink in backlinks {
-                                if ui
-                                    .link(RichText::new(backlink).small())
-                                    .clicked()
-                                {
+                                if ui.link(RichText::new(backlink).small()).clicked() {
                                     self.spotlight.pending_note = Some(backlink.clone());
                                 }
                             }
@@ -2107,12 +2131,7 @@ fn draw_radar(
     );
 }
 
-fn terminal_spec(
-    command: &str,
-    cols: u16,
-    rows: u16,
-    cwd: Option<PathBuf>,
-) -> TerminalSpec {
+fn terminal_spec(command: &str, cols: u16, rows: u16, cwd: Option<PathBuf>) -> TerminalSpec {
     let trimmed = command.trim();
     let mut spec = if trimmed.is_empty() {
         TerminalSpec::shell(cols, rows)
@@ -2200,7 +2219,11 @@ fn slugify(text: &str) -> String {
         .unwrap_or("Заметка");
     let mut cleaned = String::new();
     for ch in line.chars().take(48) {
-        let mapped = if ch.is_alphanumeric() || ch == '_' { ch } else { '-' };
+        let mapped = if ch.is_alphanumeric() || ch == '_' {
+            ch
+        } else {
+            '-'
+        };
         if mapped == '-' {
             if !cleaned.ends_with('-') {
                 cleaned.push('-');
@@ -2408,12 +2431,13 @@ mod tests {
         let before = app.state.doc.nodes.len();
         app.send_to_agent(&source, "# Привет агенту");
         assert_eq!(app.state.doc.nodes.len(), before + 1);
-        assert!(app
-            .state
-            .doc
-            .nodes
-            .last()
-            .is_some_and(|node| node.is_terminal()));
+        assert!(
+            app.state
+                .doc
+                .nodes
+                .last()
+                .is_some_and(|node| node.is_terminal())
+        );
         assert_eq!(app.pending_terminal_input.len(), 1);
         assert!(app.state.terminal_focused());
 
@@ -2429,7 +2453,10 @@ mod tests {
         assert_eq!(split_spotlight_query("@card"), (Some('@'), "card"));
         assert_eq!(split_spotlight_query("#тег"), (Some('#'), "тег"));
         assert_eq!(split_spotlight_query(">save"), (Some('>'), "save"));
-        assert_eq!(split_spotlight_query("просто текст"), (None, "просто текст"));
+        assert_eq!(
+            split_spotlight_query("просто текст"),
+            (None, "просто текст")
+        );
     }
 
     #[test]

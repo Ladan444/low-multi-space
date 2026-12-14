@@ -216,8 +216,7 @@ fn extract_tags(line: &str, tags: &mut Vec<String>) {
         }
         let mut end = index + 1;
         while end < chars.len()
-            && (chars[end].is_alphanumeric()
-                || matches!(chars[end], '_' | '-' | '/' | '.'))
+            && (chars[end].is_alphanumeric() || matches!(chars[end], '_' | '-' | '/' | '.'))
         {
             end += 1;
         }
@@ -256,7 +255,10 @@ aliases:
 "#;
         let meta = NoteMeta::parse("notes/Архитектура_ядра.md", content);
         assert_eq!(meta.title, "Архитектура ядра");
-        assert_eq!(meta.frontmatter.get("status").map(String::as_str), Some("draft"));
+        assert_eq!(
+            meta.frontmatter.get("status").map(String::as_str),
+            Some("draft")
+        );
         assert!(meta.tags.contains(&"rust".to_owned()));
         assert!(meta.tags.contains(&"рендер".to_owned()));
         assert!(meta.tags.contains(&"проект-X".to_owned()));

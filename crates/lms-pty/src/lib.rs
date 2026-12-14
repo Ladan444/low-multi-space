@@ -15,8 +15,8 @@ use thiserror::Error;
 
 pub use agents::AgentPreset;
 pub use runner::{
-    RunOutput, RunnerContext, RunnerControl, RunnerError, RunnerEvent, RunnerEventSink,
-    RunnerSpec, run_headless,
+    RunOutput, RunnerContext, RunnerControl, RunnerError, RunnerEvent, RunnerEventSink, RunnerSpec,
+    run_headless,
 };
 
 pub use terminal::{

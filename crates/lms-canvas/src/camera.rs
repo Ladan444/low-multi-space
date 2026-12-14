@@ -148,10 +148,8 @@ impl Camera {
         let vh = viewport.height().max(64.0) as f64;
         let bw = bounds.width().max(1.0);
         let bh = bounds.height().max(1.0);
-        let zoom = ((vw / bw).min(vh / bh) * 0.82).clamp(
-            f64::from(MIN_ZOOM),
-            f64::from(MAX_ZOOM),
-        ) as f32;
+        let zoom =
+            ((vw / bw).min(vh / bh) * 0.82).clamp(f64::from(MIN_ZOOM), f64::from(MAX_ZOOM)) as f32;
         self.fly_to(bounds.center(), zoom);
     }
 
@@ -195,8 +193,10 @@ impl Camera {
             self.zoom = if settled { self.target_zoom } else { new_zoom };
             if let Some(anchor_screen) = self.anchor_screen {
                 let viewport_center = viewport.center();
-                let offset_x = f64::from(anchor_screen.x - viewport_center.x) / f64::from(self.zoom);
-                let offset_y = f64::from(anchor_screen.y - viewport_center.y) / f64::from(self.zoom);
+                let offset_x =
+                    f64::from(anchor_screen.x - viewport_center.x) / f64::from(self.zoom);
+                let offset_y =
+                    f64::from(anchor_screen.y - viewport_center.y) / f64::from(self.zoom);
                 self.center.x = self.anchor_world.x - offset_x;
                 self.center.y = self.anchor_world.y - offset_y;
                 if settled {
@@ -287,7 +287,10 @@ mod tests {
         let tl = camera.world_to_screen(bounds.min, viewport);
         let br = camera.world_to_screen(bounds.max, viewport);
         assert!(tl.x >= 0.0 && tl.y >= 0.0, "{tl:?}");
-        assert!(br.x <= viewport.width() && br.y <= viewport.height(), "{br:?}");
+        assert!(
+            br.x <= viewport.width() && br.y <= viewport.height(),
+            "{br:?}"
+        );
     }
 
     #[test]

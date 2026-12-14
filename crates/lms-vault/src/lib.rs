@@ -21,9 +21,7 @@ use thiserror::Error;
 
 pub use index::{IndexEntry, SearchHit, VaultIndex, tokenize};
 pub use markdown::NoteMeta;
-pub use suppression::{
-    ContentHash, WriteSuppressionRegistry, content_hash, hash_to_bytes,
-};
+pub use suppression::{ContentHash, WriteSuppressionRegistry, content_hash, hash_to_bytes};
 pub use watcher::{VaultWatcher, WatcherSignal};
 
 /// Maximum size of a single markdown note read into memory (4 MiB).
@@ -287,12 +285,7 @@ fn rel_path_string(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn collect_markdown(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<NoteEntry>,
-) -> Result<()> {
+fn collect_markdown(root: &Path, dir: &Path, depth: usize, out: &mut Vec<NoteEntry>) -> Result<()> {
     if depth > 12 || out.len() >= MAX_NOTES {
         return Ok(());
     }
