@@ -146,7 +146,7 @@ impl PerfStats {
         }
         self.last_log = Some(now);
         log::info!(
-            "perf frame={:.2}ms p50={:.2}ms p95={:.2}ms update={:.2}ms redraws={}/s grid={:.2}ms cards={:.2}ms terminal={:.2}ms markdown={:.2}ms minimap={:.2}ms nodes={}/{}",
+            "perf frame={:.2}ms p50={:.2}ms p95={:.2}ms update={:.2}ms redraws={}/s grid={:.2}ms cards={:.2}ms terminal={:.2}ms markdown={:.2}ms minimap={:.2}ms links={:.2}ms edges={} nodes={}/{}",
             self.last_frame_ms,
             Self::percentile(&self.frame_ms, 0.50),
             Self::percentile(&self.frame_ms, 0.95),
@@ -157,6 +157,8 @@ impl PerfStats {
             stats.terminal_ms,
             stats.markdown_ms,
             stats.minimap_ms,
+            stats.links_ms,
+            stats.edges,
             stats.visible_nodes,
             stats.total_nodes,
         );
@@ -1452,11 +1454,13 @@ impl LmsApp {
                     ))
                     .monospace(),
                 );
+                ui.label(RichText::new(format!("links {:.2} ms", stats.links_ms)).monospace());
                 ui.label(
                     RichText::new(format!(
-                        "{} visible / {} nodes  ·  {}",
+                        "{} visible / {} nodes  ·  {} links  ·  {}",
                         stats.visible_nodes,
                         stats.total_nodes,
+                        stats.edges,
                         stats.lod.as_str()
                     ))
                     .small()

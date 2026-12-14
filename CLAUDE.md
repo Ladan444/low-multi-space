@@ -7,6 +7,8 @@
 3. Unified Internal Spotlight Omnibar (`Ctrl+Space` / `Ctrl+K` / `/`): split-pane live preview, spatial radar, prefix modes (`@`, `#`, `>`, `?`), smooth camera fly-to.
 4. Quick Scratchpad (`Alt+S`): instant thought buffer convertible to `.md` notes, prompts, or workflow inputs.
 5. Dual-Mode Terminal & CLI AI Runtime: interactive VTE terminal card (`alacritty_terminal`) + headless async runner (`tokio::process::Command`) with Zero-MCP data bus (`Arc<NodeValue>`).
+6. Spatial Graph Links: left/right card ports, Bezier connectors, selection and deletion, persisted as JSON Canvas edges with an `lms` port extension. Links are declarative — they never execute anything.
+7. Context Menus: right-click on the canvas, on a card header/body and inside a terminal (copy / paste / clear) with no cross-talk between the three menus.
 
 ## 2. Strict Rules
 - PURE RUST (`eframe`/`egui` + `wgpu`). No WebView/Tauri/Electron, no MCP servers.

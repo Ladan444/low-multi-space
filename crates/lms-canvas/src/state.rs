@@ -4,19 +4,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
-    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
+    Align2, Color32, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use egui_commonmark::CommonMarkCache;
 use lms_pty::{AgentPreset, TerminalSnapshot};
 use lms_types::{
-    CanvasFile, CanvasNode, LmsKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeId, NodeType, WorldPos,
-    WorldRect,
+    CanvasEdge, CanvasFile, CanvasNode, LmsKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeId, NodeSide,
+    NodeType, WorldPos, WorldRect,
 };
 
 use crate::camera::Camera;
 use crate::card::{self, CardMenuCommand, CardRuntime};
 use crate::grid;
+use crate::links::{self, PortKind};
 use crate::lod::Lod;
 use crate::minimap;
 use crate::palette::Palette;
@@ -72,6 +73,7 @@ pub struct CanvasStats {
     pub total_nodes: usize,
     pub visible_nodes: usize,
     pub selected_nodes: usize,
+    pub edges: usize,
     pub lod: Lod,
     pub zoom: f32,
     pub fps: f32,
@@ -80,6 +82,7 @@ pub struct CanvasStats {
     pub terminal_ms: f32,
     pub markdown_ms: f32,
     pub minimap_ms: f32,
+    pub links_ms: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +119,15 @@ pub struct CanvasState {
     requests: Vec<CanvasRequest>,
     rename: Option<RenameDialog>,
     pending_paste: Option<(NodeId, Instant)>,
+    edge_drag: Option<EdgeDrag>,
+    selected_edge: Option<NodeId>,
+}
+
+/// In-progress link drag from an output port.
+#[derive(Debug, Clone)]
+struct EdgeDrag {
+    from: NodeId,
+    cursor: Pos2,
 }
 
 /// Inline title editor opened from the card context menu.
@@ -155,6 +167,8 @@ impl CanvasState {
             requests: Vec::new(),
             rename: None,
             pending_paste: None,
+            edge_drag: None,
+            selected_edge: None,
         }
     }
 
@@ -176,6 +190,8 @@ impl CanvasState {
         self.dirty = false;
         self.rename = None;
         self.pending_paste = None;
+        self.edge_drag = None;
+        self.selected_edge = None;
     }
 
     pub fn add_card(&mut self, node: CanvasNode, select: bool) -> NodeId {
@@ -481,6 +497,7 @@ impl CanvasState {
             self.runtime.remove(id);
         }
         self.selection.clear();
+        self.selected_edge = None;
         self.dirty = true;
         true
     }
@@ -614,12 +631,101 @@ impl CanvasState {
         true
     }
 
+    /// Create a link between an output port and an input port.
+    ///
+    /// Returns the new edge id, or `None` for invalid links (same card,
+    /// groups, duplicates). Links are stored with the Obsidian `fromSide` /
+    /// `toSide` fields plus an `lms` object that records the port contract.
+    pub fn connect_ports(&mut self, from: &NodeId, to: &NodeId) -> Option<NodeId> {
+        if from == to {
+            return None;
+        }
+        let from_node = self.doc.node(from)?;
+        let to_node = self.doc.node(to)?;
+        if from_node.node_type == NodeType::Group || to_node.node_type == NodeType::Group {
+            return None;
+        }
+        if self
+            .doc
+            .edges
+            .iter()
+            .any(|edge| &edge.from_node == from && &edge.to_node == to)
+        {
+            return None;
+        }
+        let id = NodeId::new_random();
+        let mut edge = CanvasEdge::new(id.clone(), from.clone(), to.clone());
+        edge.from_side = Some(NodeSide::Right);
+        edge.to_side = Some(NodeSide::Left);
+        edge.extra.insert(
+            "lms".to_owned(),
+            serde_json::json!({
+                "kind": "link",
+                "fromPort": "output",
+                "toPort": "input",
+            }),
+        );
+        self.doc.edges.push(edge);
+        self.selected_edge = Some(id.clone());
+        self.selection.clear();
+        self.dirty = true;
+        Some(id)
+    }
+
+    pub fn remove_edge(&mut self, id: &NodeId) -> bool {
+        let before = self.doc.edges.len();
+        self.doc.edges.retain(|edge| &edge.id != id);
+        if self.doc.edges.len() == before {
+            return false;
+        }
+        if self.selected_edge.as_ref() == Some(id) {
+            self.selected_edge = None;
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub fn selected_edge_id(&self) -> Option<&NodeId> {
+        self.selected_edge.as_ref()
+    }
+
+    pub fn select_edge(&mut self, id: &NodeId) {
+        if self.doc.edges.iter().any(|edge| &edge.id == id) {
+            self.selected_edge = Some(id.clone());
+            self.selection.clear();
+            self.terminal_focus = None;
+        }
+    }
+
+    /// Delete the selected link, if any. Returns `false` when nothing is
+    /// selected so callers can fall back to deleting nodes.
+    pub fn delete_selected_edge(&mut self) -> bool {
+        let Some(id) = self.selected_edge.clone() else {
+            return false;
+        };
+        self.remove_edge(&id)
+    }
+
+    /// Link endpoints in screen space, used by tests and hit testing.
+    pub fn edge_screen_points(&self, edge: &CanvasEdge, viewport: Rect) -> Option<[Pos2; 4]> {
+        let from = self.doc.node(&edge.from_node)?;
+        let to = self.doc.node(&edge.to_node)?;
+        let from_rect = self
+            .camera
+            .world_to_screen_rect(from.world_rect(), viewport);
+        let to_rect = self.camera.world_to_screen_rect(to.world_rect(), viewport);
+        let start = links::side_pos(from_rect, edge.from_side.unwrap_or(NodeSide::Right));
+        let end = links::side_pos(to_rect, edge.to_side.unwrap_or(NodeSide::Left));
+        Some(links::curve_points(start, end))
+    }
+
     pub fn select_node(&mut self, id: &NodeId, fly: bool) {
         if self.doc.node(id).is_none() {
             return;
         }
         self.selection.clear();
         self.selection.insert(id.clone());
+        self.selected_edge = None;
         if fly {
             self.fly_to_node(id);
         }
@@ -725,6 +831,223 @@ impl CanvasState {
             }
         }
         None
+    }
+
+    /// Draw links below the cards and register their hit areas.
+    ///
+    /// Links are painted before the cards so they never obscure card content,
+    /// and their hit circles are registered before the cards so a card on top
+    /// always wins the click.
+    fn paint_links(&mut self, ui: &mut Ui, rect: Rect) {
+        if self.doc.edges.is_empty() {
+            return;
+        }
+        let painter = ui.painter_at(rect);
+        let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+        let mut card_rects: Vec<Rect> = Vec::with_capacity(self.doc.nodes.len());
+        for node in &self.doc.nodes {
+            let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
+            if screen.intersects(rect) {
+                card_rects.push(screen);
+            }
+        }
+
+        let mut pending_select: Option<NodeId> = None;
+        let mut pending_delete: Option<NodeId> = None;
+        let mut hit_points: Vec<Pos2> = Vec::new();
+
+        for edge in &self.doc.edges {
+            let Some(points) = self.edge_screen_points(edge, rect) else {
+                continue;
+            };
+            let selected = self.selected_edge.as_ref() == Some(&edge.id);
+            let hovered = pointer.is_some_and(|position| {
+                links::distance_to_curve(points, position) <= links::EDGE_HIT_DISTANCE
+            });
+            let color = if selected {
+                self.palette.highlight
+            } else if hovered {
+                self.palette.accent
+            } else {
+                self.palette.text_faint
+            };
+            let width = if selected || hovered { 2.6 } else { 1.6 };
+            links::paint_edge(&painter, points, color, width);
+            links::paint_arrow(&painter, points, color);
+
+            // Hit widgets only exist while the pointer can actually touch
+            // the curve, which keeps busy graphs cheap.
+            let reachable = selected
+                || pointer.is_some_and(|position| {
+                    links::curve_bounds(points).expand(10.0).contains(position)
+                });
+            if !reachable {
+                continue;
+            }
+            links::edge_hit_points(points, &mut hit_points);
+            for (index, point) in hit_points.iter().enumerate() {
+                if card_rects
+                    .iter()
+                    .any(|card| card.expand(1.0).contains(*point))
+                {
+                    continue;
+                }
+                let response = ui.interact(
+                    Rect::from_center_size(*point, Vec2::splat(24.0)),
+                    ui.scope_id()
+                        .with(("lms-edge-hit", edge.id.as_str(), index)),
+                    Sense::click(),
+                );
+                if response.clicked() {
+                    pending_select = Some(edge.id.clone());
+                }
+                response.context_menu(|ui| {
+                    ui.label(
+                        RichText::new("Связь карточек")
+                            .small()
+                            .color(self.palette.text_weak),
+                    );
+                    ui.separator();
+                    if ui.button("Удалить связь").clicked() {
+                        pending_delete = Some(edge.id.clone());
+                        ui.close();
+                    }
+                });
+            }
+        }
+
+        if let Some(id) = pending_delete {
+            self.remove_edge(&id);
+        } else if let Some(id) = pending_select {
+            self.select_edge(&id);
+        }
+    }
+
+    /// Ports, link dragging and the drag preview. Ports are only drawn at the
+    /// closest zoom level, where cards show their real widgets.
+    fn handle_ports(&mut self, ui: &mut Ui, rect: Rect, lod: Lod) {
+        let ctx = ui.ctx().clone();
+        let painter = ui.painter_at(rect);
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let primary_pressed = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+        let primary_released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
+        let ports_visible = lod == Lod::Two;
+
+        if ports_visible && primary_pressed {
+            if let Some(position) = pointer {
+                let source = self.doc.nodes.iter().find_map(|node| {
+                    if !links::node_has_ports(node) {
+                        return None;
+                    }
+                    let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
+                    if !screen.intersects(rect) {
+                        return None;
+                    }
+                    let output = links::port_pos(screen, PortKind::Output);
+                    links::port_hit_rect(output)
+                        .contains(position)
+                        .then(|| (node.id.clone(), output))
+                });
+                if let Some((id, output)) = source {
+                    self.edge_drag = Some(EdgeDrag {
+                        from: id,
+                        cursor: output,
+                    });
+                    self.selected_edge = None;
+                }
+            }
+        }
+
+        if self.edge_drag.is_some() {
+            if let Some(position) = pointer {
+                if let Some(drag) = self.edge_drag.as_mut() {
+                    drag.cursor = position;
+                }
+            }
+            if primary_released {
+                let drag = self.edge_drag.take().expect("edge drag");
+                if let Some(position) = pointer {
+                    let target = self.doc.nodes.iter().find_map(|node| {
+                        if node.id == drag.from || !links::node_has_ports(node) {
+                            return None;
+                        }
+                        let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
+                        if !screen.intersects(rect) {
+                            return None;
+                        }
+                        let input = links::port_pos(screen, PortKind::Input);
+                        links::port_hit_rect(input)
+                            .contains(position)
+                            .then(|| node.id.clone())
+                    });
+                    if let Some(to) = target {
+                        self.connect_ports(&drag.from, &to);
+                    }
+                }
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        if !ports_visible {
+            return;
+        }
+
+        for node in &self.doc.nodes {
+            if !links::node_has_ports(node) {
+                continue;
+            }
+            let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
+            if !screen.intersects(rect) {
+                continue;
+            }
+            let accent = self.palette.accent_for(node);
+            let drag_source = self
+                .edge_drag
+                .as_ref()
+                .is_some_and(|drag| drag.from == node.id);
+            for kind in [PortKind::Input, PortKind::Output] {
+                let center = links::port_pos(screen, kind);
+                let hovered =
+                    pointer.is_some_and(|position| links::port_hit_rect(center).contains(position));
+                let highlight = hovered || (drag_source && kind == PortKind::Output);
+                links::paint_port(
+                    &painter,
+                    center,
+                    kind,
+                    if highlight {
+                        self.palette.highlight
+                    } else {
+                        accent
+                    },
+                    highlight,
+                );
+                if hovered {
+                    let (align, offset) = match kind {
+                        PortKind::Input => (Align2::RIGHT_CENTER, vec2(-14.0, 0.0)),
+                        PortKind::Output => (Align2::LEFT_CENTER, vec2(14.0, 0.0)),
+                    };
+                    painter.text(
+                        center + offset,
+                        align,
+                        format!("{} · {}", kind.label(), links::node_port_label(node)),
+                        FontId::proportional(11.0),
+                        self.palette.text_weak,
+                    );
+                }
+            }
+        }
+
+        if let Some(drag) = &self.edge_drag {
+            let Some(node) = self.doc.node(&drag.from) else {
+                return;
+            };
+            let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
+            let start = links::port_pos(screen, PortKind::Output);
+            let points = links::curve_points(start, drag.cursor);
+            links::paint_edge(&painter, points, self.palette.highlight, 2.0);
+            painter.circle_filled(drag.cursor, 3.5, self.palette.highlight);
+        }
     }
 
     /// Apply a right-click command collected from a card.
@@ -883,6 +1206,7 @@ impl CanvasState {
         if self.terminal_focus.as_ref() != Some(id) {
             self.terminal_focus = None;
         }
+        self.selected_edge = None;
         if shift {
             if !self.selection.remove(id) {
                 self.selection.insert(id.clone());
@@ -1010,6 +1334,7 @@ impl CanvasState {
                 } else {
                     self.selection.clear();
                     self.terminal_focus = None;
+                    self.selected_edge = None;
                     self.bg_drag = Some(BgDrag::Pan);
                 }
             }
@@ -1114,7 +1439,9 @@ impl CanvasState {
                 i.consume_key(Modifiers::NONE, Key::Delete)
                     || i.consume_key(Modifiers::NONE, Key::Backspace)
             }) {
-                self.delete_selected();
+                if !self.delete_selected_edge() {
+                    self.delete_selected();
+                }
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
                 self.select_all();
@@ -1124,6 +1451,8 @@ impl CanvasState {
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.selection.clear();
+            self.selected_edge = None;
+            self.edge_drag = None;
             self.bg_drag = None;
             self.marquee_current = None;
         }
@@ -1134,6 +1463,10 @@ impl CanvasState {
             grid::paint(&painter, rect, &self.camera, &self.palette);
         }
         let grid_ms = grid_start.elapsed().as_secs_f32() * 1000.0;
+
+        let links_start = Instant::now();
+        self.paint_links(ui, rect);
+        let mut links_ms = links_start.elapsed().as_secs_f32() * 1000.0;
 
         let visible_world = self.camera.visible_world(rect);
         let mut order: Vec<usize> = self
@@ -1388,6 +1721,11 @@ impl CanvasState {
             }
         }
 
+        // Ports and link dragging paint above the cards.
+        let ports_start = Instant::now();
+        self.handle_ports(ui, rect, lod);
+        links_ms += ports_start.elapsed().as_secs_f32() * 1000.0;
+
         // Marquee overlay.
         if let Some(BgDrag::Marquee { start, .. }) = self.bg_drag {
             if let Some(current) = self.marquee_current {
@@ -1458,6 +1796,7 @@ impl CanvasState {
             total_nodes: self.doc.nodes.len(),
             visible_nodes: order.len(),
             selected_nodes: self.selection.len(),
+            edges: self.doc.edges.len(),
             lod,
             zoom,
             fps: self.fps_smoothed,
@@ -1466,6 +1805,7 @@ impl CanvasState {
             terminal_ms,
             markdown_ms,
             minimap_ms,
+            links_ms,
         };
         self.stats
     }
@@ -1846,6 +2186,92 @@ mod tests {
         assert!(node.is_scratchpad());
         assert_eq!(state.doc.scratchpad().map(|node| &node.id), Some(&id));
         assert!(state.ensure_scratchpad() == id);
+    }
+
+    #[test]
+    fn connect_ports_creates_typed_edge() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        let edge_id = state.connect_ports(&a, &b).expect("edge");
+        assert_eq!(state.doc.edges.len(), 1);
+        let edge = &state.doc.edges[0];
+        assert_eq!(edge.id, edge_id);
+        assert_eq!(edge.from_node, a);
+        assert_eq!(edge.to_node, b);
+        assert_eq!(edge.from_side, Some(NodeSide::Right));
+        assert_eq!(edge.to_side, Some(NodeSide::Left));
+        let lms = edge.extra.get("lms").cloned().expect("lms extension");
+        assert_eq!(lms["kind"], "link");
+        assert_eq!(lms["fromPort"], "output");
+        assert_eq!(lms["toPort"], "input");
+        assert_eq!(state.selected_edge_id(), Some(&edge_id));
+        assert!(state.take_dirty());
+
+        // Self links, duplicates and group targets are rejected.
+        assert!(state.connect_ports(&a, &a).is_none());
+        assert!(state.connect_ports(&a, &b).is_none());
+        assert_eq!(state.doc.edges.len(), 1);
+    }
+
+    #[test]
+    fn links_survive_round_trip_and_follow_node_deletion() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        state.connect_ports(&a, &b).expect("edge");
+
+        let json = serde_json::to_string(&state.doc).expect("serialize");
+        let mut loaded: CanvasFile = serde_json::from_str(&json).expect("parse");
+        loaded.sanitize();
+        assert_eq!(loaded.edges.len(), 1);
+        assert_eq!(loaded.edges[0], state.doc.edges[0]);
+        state.set_doc(loaded);
+        assert_eq!(state.doc.edges.len(), 1);
+
+        assert!(state.delete_node(&b));
+        assert!(state.doc.edges.is_empty(), "edges follow their nodes");
+    }
+
+    #[test]
+    fn edge_selection_and_delete() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        let edge_id = state.connect_ports(&a, &b).expect("edge");
+
+        state.select_node(&a, false);
+        assert!(state.selected_edge_id().is_none());
+        state.select_edge(&edge_id);
+        assert_eq!(state.selected_edge_id(), Some(&edge_id));
+        assert!(state.selection.is_empty());
+
+        assert!(state.delete_selected_edge());
+        assert!(state.doc.edges.is_empty());
+        assert!(!state.delete_selected_edge());
+        assert_eq!(state.doc.nodes.len(), 2, "only the link is deleted");
+    }
+
+    #[test]
+    fn edge_screen_points_start_and_end_on_ports() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        state.connect_ports(&a, &b).expect("edge");
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let edge = state.doc.edges[0].clone();
+        let points = state.edge_screen_points(&edge, viewport).expect("points");
+        let from_rect = state
+            .camera
+            .world_to_screen_rect(state.doc.node(&a).expect("a").world_rect(), viewport);
+        let to_rect = state
+            .camera
+            .world_to_screen_rect(state.doc.node(&b).expect("b").world_rect(), viewport);
+        assert_eq!(
+            points[0],
+            crate::links::port_pos(from_rect, PortKind::Output)
+        );
+        assert_eq!(points[3], crate::links::port_pos(to_rect, PortKind::Input));
     }
 
     #[test]

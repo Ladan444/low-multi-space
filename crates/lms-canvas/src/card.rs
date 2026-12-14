@@ -291,7 +291,7 @@ pub fn show_card(
     );
 
     // Title (clipped to the header).
-    let title_font = FontId::proportional((14.0 * zoom).clamp(7.0, 42.0));
+    let title_font = FontId::proportional(quantize_font(14.0 * zoom).clamp(7.0, 42.0));
     let title = node.title();
     let title_pos = pos2(
         header.left() + stripe_width + (10.0 * zoom).max(6.0),
@@ -725,11 +725,20 @@ fn terminal_menu_items(ui: &mut Ui, command: &mut Option<CardMenuCommand>) {
     }
 }
 
+/// Snap a zoom-derived font size to half-pixel steps.
+///
+/// Fractional sizes would otherwise mint a new glyph set and a new text
+/// layout on every frame while zooming, which bloats the glyph atlas and
+/// invalidates the terminal/markdown caches continuously.
+fn quantize_font(px: f32) -> f32 {
+    (px.clamp(5.0, 96.0) * 2.0).round() / 2.0
+}
+
 fn apply_zoom(ui: &mut Ui, zoom: f32) {
     let zoom = zoom.clamp(0.05, 3.0);
     let style = ui.style_mut();
     for font in style.text_styles.values_mut() {
-        font.size = (font.size * zoom).clamp(5.0, 96.0);
+        font.size = quantize_font(font.size * zoom);
     }
     style.spacing.item_spacing *= zoom;
     style.spacing.button_padding *= zoom;
@@ -771,7 +780,7 @@ fn show_terminal(
     outcome: &mut CardOutcome,
 ) {
     painter.rect_filled(body_rect, CornerRadius::same(4), palette.canvas_bg);
-    let font_size = (TERMINAL_FONT_BASE * zoom).clamp(8.0, 34.0);
+    let font_size = quantize_font(TERMINAL_FONT_BASE * zoom).clamp(8.0, 34.0);
     let font = FontId::monospace(font_size);
     let char_width = painter
         .layout_no_wrap("M".to_owned(), font.clone(), palette.text)
@@ -812,7 +821,7 @@ fn show_terminal(
             body_rect.center(),
             Align2::CENTER_CENTER,
             message,
-            FontId::proportional((12.0 * zoom).clamp(8.0, 26.0)),
+            FontId::proportional(quantize_font(12.0 * zoom).clamp(8.0, 26.0)),
             if runtime.terminal.error.is_some() {
                 palette.accent_scratch
             } else {
@@ -917,7 +926,7 @@ fn show_terminal(
             pos2(body_rect.left() + 6.0, body_rect.bottom() - 4.0),
             Align2::LEFT_BOTTOM,
             error,
-            FontId::proportional((10.0 * zoom).clamp(7.0, 16.0)),
+            FontId::proportional(quantize_font(10.0 * zoom).clamp(7.0, 16.0)),
             palette.accent_scratch,
         );
     } else if let Some(code) = runtime.terminal.exited {
@@ -929,7 +938,7 @@ fn show_terminal(
             pos2(body_rect.left() + 6.0, body_rect.bottom() - 4.0),
             Align2::LEFT_BOTTOM,
             label,
-            FontId::proportional((10.0 * zoom).clamp(7.0, 16.0)),
+            FontId::proportional(quantize_font(10.0 * zoom).clamp(7.0, 16.0)),
             palette.text_faint,
         );
     }
@@ -1154,7 +1163,7 @@ fn paint_snippet(
         return;
     }
     let snippet: String = trimmed.chars().take(420).collect();
-    let font = FontId::proportional((12.0 * zoom).clamp(6.0, 28.0));
+    let font = FontId::proportional(quantize_font(12.0 * zoom).clamp(6.0, 28.0));
     let galley = painter.layout(snippet, font, palette.text_weak, body_rect.width());
     painter
         .with_clip_rect(body_rect)
