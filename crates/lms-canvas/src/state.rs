@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn terminal_and_runner_cards_render_and_request_pty() {
-        use lms_pty::{AgentPreset, TerminalSnapshot};
+        use lms_pty::TerminalSnapshot;
 
         let mut state = CanvasState::new();
         let world = WorldPos::new(0.0, 0.0);
