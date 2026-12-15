@@ -2429,6 +2429,25 @@ mod tests {
         );
 
         assert_eq!(state.selected_edge_id(), Some(&edge_id));
+
+        // Delete removes the selected link through the canvas shortcut path.
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw.events.push(egui::Event::Key {
+            key: Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut output = ctx.run_ui(raw, |ui| {
+            let _ = state.ui(ui);
+        });
+        output.textures_delta.clear();
+        assert!(state.doc.edges.is_empty(), "Delete must remove the link");
+        assert_eq!(state.doc.nodes.len(), 2, "cards stay");
     }
 
     #[test]
