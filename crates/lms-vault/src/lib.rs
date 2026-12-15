@@ -352,7 +352,7 @@ fn temp_path(dest: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lms_types::{CanvasNode, NodeId};
+    use lms_types::{CanvasEdge, CanvasNode, NodeId, NodeSide};
 
     fn temp_vault() -> (tempfile::TempDir, Vault) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -444,6 +444,59 @@ mod tests {
         assert_eq!(loaded, doc);
         assert!(vault.canvas_path().exists());
         assert_eq!(vault.canvas_path().file_name().unwrap(), "workspace.canvas");
+    }
+
+    #[test]
+    fn canvas_edges_with_lms_ports_round_trip_through_disk() {
+        let (_dir, vault) = temp_vault();
+        let registry = WriteSuppressionRegistry::new();
+        let from = NodeId::new("scratch").expect("id");
+        let to = NodeId::new("note").expect("id");
+        let mut doc = CanvasFile::default();
+        doc.nodes.push(CanvasNode::new_scratchpad(
+            from.clone(),
+            -420.0,
+            0.0,
+            320.0,
+            240.0,
+            "# Откуда",
+        ));
+        doc.nodes.push(CanvasNode::new_markdown(
+            to.clone(),
+            "План_MVP.md",
+            0.0,
+            0.0,
+            400.0,
+            300.0,
+        ));
+        let mut edge = CanvasEdge::new(NodeId::new("edge1").expect("id"), from, to);
+        edge.from_side = Some(NodeSide::Right);
+        edge.to_side = Some(NodeSide::Left);
+        edge.extra.insert(
+            "lms".to_owned(),
+            serde_json::json!({
+                "kind": "link",
+                "fromPort": "output",
+                "toPort": "input",
+            }),
+        );
+        doc.edges.push(edge);
+
+        vault.write_canvas(&doc, &registry).expect("save canvas");
+        let raw = fs::read_to_string(vault.canvas_path()).expect("read raw");
+        assert!(raw.contains("\"fromPort\": \"output\""), "{raw}");
+        assert!(raw.contains("\"fromSide\": \"right\""), "{raw}");
+
+        let loaded = vault.read_canvas().expect("load").expect("present");
+        assert_eq!(loaded.edges.len(), 1);
+        assert_eq!(loaded, doc);
+        assert_eq!(
+            loaded.edges[0]
+                .extra
+                .get("lms")
+                .map(|value| &value["toPort"]),
+            Some(&serde_json::json!("input"))
+        );
     }
 
     #[test]

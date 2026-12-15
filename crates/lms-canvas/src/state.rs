@@ -966,23 +966,8 @@ impl CanvasState {
             }
             if primary_released {
                 let drag = self.edge_drag.take().expect("edge drag");
-                if let Some(position) = pointer {
-                    let target = self.doc.nodes.iter().find_map(|node| {
-                        if node.id == drag.from || !links::node_has_ports(node) {
-                            return None;
-                        }
-                        let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
-                        if !screen.intersects(rect) {
-                            return None;
-                        }
-                        let input = links::port_pos(screen, PortKind::Input);
-                        links::port_hit_rect(input)
-                            .contains(position)
-                            .then(|| node.id.clone())
-                    });
-                    if let Some(to) = target {
-                        self.connect_ports(&drag.from, &to);
-                    }
+                if let Some(to) = self.link_drop_target(&drag.from, pointer, rect) {
+                    self.connect_ports(&drag.from, &to);
                 }
             } else {
                 ctx.request_repaint();
@@ -992,6 +977,11 @@ impl CanvasState {
         if !ports_visible {
             return;
         }
+
+        let drop_target = self
+            .edge_drag
+            .as_ref()
+            .and_then(|drag| self.link_drop_target(&drag.from, pointer, rect));
 
         for node in &self.doc.nodes {
             if !links::node_has_ports(node) {
@@ -1006,11 +996,14 @@ impl CanvasState {
                 .edge_drag
                 .as_ref()
                 .is_some_and(|drag| drag.from == node.id);
+            let is_drop_target = drop_target.as_ref() == Some(&node.id);
             for kind in [PortKind::Input, PortKind::Output] {
                 let center = links::port_pos(screen, kind);
                 let hovered =
                     pointer.is_some_and(|position| links::port_hit_rect(center).contains(position));
-                let highlight = hovered || (drag_source && kind == PortKind::Output);
+                let highlight = hovered
+                    || (drag_source && kind == PortKind::Output)
+                    || (is_drop_target && kind == PortKind::Input);
                 links::paint_port(
                     &painter,
                     center,
@@ -1022,7 +1015,7 @@ impl CanvasState {
                     },
                     highlight,
                 );
-                if hovered {
+                if hovered || (is_drop_target && kind == PortKind::Input) {
                     let (align, offset) = match kind {
                         PortKind::Input => (Align2::RIGHT_CENTER, vec2(-14.0, 0.0)),
                         PortKind::Output => (Align2::LEFT_CENTER, vec2(14.0, 0.0)),
@@ -1045,9 +1038,32 @@ impl CanvasState {
             let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
             let start = links::port_pos(screen, PortKind::Output);
             let points = links::curve_points(start, drag.cursor);
-            links::paint_edge(&painter, points, self.palette.highlight, 2.0);
-            painter.circle_filled(drag.cursor, 3.5, self.palette.highlight);
+            let color = if drop_target.is_some() {
+                self.palette.highlight
+            } else {
+                self.palette.accent
+            };
+            links::paint_edge(&painter, points, color, 2.0);
+            painter.circle_filled(drag.cursor, 3.5, color);
         }
+    }
+
+    /// Card whose input port would accept a link released at `pointer`.
+    fn link_drop_target(&self, from: &NodeId, pointer: Option<Pos2>, rect: Rect) -> Option<NodeId> {
+        let position = pointer?;
+        self.doc.nodes.iter().find_map(|node| {
+            if &node.id == from || !links::node_has_ports(node) {
+                return None;
+            }
+            let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
+            if !screen.intersects(rect) {
+                return None;
+            }
+            let input = links::port_pos(screen, PortKind::Input);
+            links::port_hit_rect(input)
+                .contains(position)
+                .then(|| node.id.clone())
+        })
     }
 
     /// Apply a right-click command collected from a card.
@@ -2253,6 +2269,28 @@ mod tests {
     }
 
     #[test]
+    fn link_drop_target_requires_an_input_port_on_another_card() {
+        let mut state = CanvasState::new();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        let b_rect = state
+            .camera
+            .world_to_screen_rect(state.doc.node(&b).expect("b").world_rect(), viewport);
+        let input = crate::links::port_pos(b_rect, PortKind::Input);
+        assert_eq!(
+            state.link_drop_target(&a, Some(input), viewport),
+            Some(b.clone())
+        );
+        assert_eq!(state.link_drop_target(&b, Some(input), viewport), None);
+        assert_eq!(
+            state.link_drop_target(&a, Some(pos2(2.0, 2.0)), viewport),
+            None
+        );
+        assert_eq!(state.link_drop_target(&a, None, viewport), None);
+    }
+
+    #[test]
     fn edge_screen_points_start_and_end_on_ports() {
         let mut state = CanvasState::new();
         let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
@@ -2272,6 +2310,125 @@ mod tests {
             crate::links::port_pos(from_rect, PortKind::Output)
         );
         assert_eq!(points[3], crate::links::port_pos(to_rect, PortKind::Input));
+    }
+
+    /// Drives `CanvasState::ui` with synthetic pointer events, so the whole
+    /// press-drag-release path is exercised, not just `connect_ports`.
+    fn run_frames(
+        ctx: &egui::Context,
+        state: &mut CanvasState,
+        screen: Rect,
+        frames: impl IntoIterator<Item = Vec<egui::Event>>,
+    ) {
+        for events in frames {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            raw.events = events;
+            let mut output = ctx.run_ui(raw, |ui| {
+                let _ = state.ui(ui);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    fn press(pos: Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn release(pos: Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn dragging_output_to_input_port_creates_a_link_end_to_end() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        let a_rect = state
+            .camera
+            .world_to_screen_rect(state.doc.node(&a).expect("a").world_rect(), screen);
+        let b_rect = state
+            .camera
+            .world_to_screen_rect(state.doc.node(&b).expect("b").world_rect(), screen);
+        let output = crate::links::port_pos(a_rect, PortKind::Output);
+        let input = crate::links::port_pos(b_rect, PortKind::Input);
+
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(output)],
+                press(output),
+                vec![egui::Event::PointerMoved(input)],
+                release(input),
+            ],
+        );
+
+        assert_eq!(state.doc.edges.len(), 1, "drag must create the link");
+        assert_eq!(state.doc.edges[0].from_node, a);
+        assert_eq!(state.doc.edges[0].to_node, b);
+        assert!(state.selected_edge_id().is_some());
+
+        // A release over empty canvas must not create anything.
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(output)],
+                press(output),
+                vec![egui::Event::PointerMoved(pos2(600.0, 700.0))],
+                release(pos2(600.0, 700.0)),
+            ],
+        );
+        assert_eq!(state.doc.edges.len(), 1);
+    }
+
+    #[test]
+    fn clicking_a_link_selects_it_end_to_end() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        let edge_id = state.connect_ports(&a, &b).expect("edge");
+        state.select_node(&a, false);
+        assert!(state.selected_edge_id().is_none());
+
+        let edge = state.doc.edges[0].clone();
+        let points = state.edge_screen_points(&edge, screen).expect("points");
+        let middle = crate::links::cubic_at(points, 0.5);
+
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(middle)],
+                press(middle),
+                release(middle),
+            ],
+        );
+
+        assert_eq!(state.selected_edge_id(), Some(&edge_id));
     }
 
     #[test]
