@@ -965,9 +965,10 @@ impl CanvasState {
                 }
             }
             if primary_released {
-                let drag = self.edge_drag.take().expect("edge drag");
-                if let Some(to) = self.link_drop_target(&drag.from, pointer, rect) {
-                    self.connect_ports(&drag.from, &to);
+                if let Some(drag) = self.edge_drag.take() {
+                    if let Some(to) = self.link_drop_target(&drag.from, pointer, rect) {
+                        self.connect_ports(&drag.from, &to);
+                    }
                 }
             } else {
                 ctx.request_repaint();
