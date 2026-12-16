@@ -178,6 +178,11 @@ impl RunnerControl {
         self.inner.pid.lock().ok().and_then(|pid| *pid)
     }
 
+    /// Whether two handles refer to the same runner instance.
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     fn set_pid(&self, pid: Option<u32>) {
         if let Ok(mut slot) = self.inner.pid.lock() {
             *slot = pid;

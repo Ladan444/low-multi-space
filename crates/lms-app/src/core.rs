@@ -510,7 +510,19 @@ fn start_runner(
     let sink_events = events.clone();
     let sink_repaint = repaint.clone();
     let sink_id = id.clone();
+    let sink_runners = Arc::clone(&runners);
+    let sink_identity = control.clone();
     let sink: RunnerEventSink = Arc::new(move |event| {
+        let current = sink_runners
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&sink_id).cloned());
+        let Some(current) = current else {
+            return;
+        };
+        if !current.same_instance(&sink_identity) {
+            return;
+        }
         let core_event = match event {
             RunnerEvent::Started { pid } => CoreEvent::RunnerStarted {
                 id: sink_id.clone(),
@@ -530,6 +542,7 @@ fn start_runner(
 
     let runners_for_task = Arc::clone(&runners);
     let task_id = id.clone();
+    let identity = control.clone();
     let task_control = control.clone();
     tokio::spawn(async move {
         let result = run_headless(spec, task_control, sink).await;
@@ -555,10 +568,21 @@ fn start_runner(
                 message: error.to_string(),
             },
         };
-        if let Ok(mut map) = runners_for_task.lock() {
-            map.remove(&task_id);
+        let should_send = if let Ok(mut map) = runners_for_task.lock() {
+            match map.get(&task_id) {
+                Some(current) if current.same_instance(&identity) => {
+                    map.remove(&task_id);
+                    true
+                }
+                None => true,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if should_send {
+            send_event(&events, &repaint, event);
         }
-        send_event(&events, &repaint, event);
     });
 }
 
@@ -1006,9 +1030,10 @@ command = "local-agent"
         let ctx = egui::Context::default();
         let bridge = CoreBridge::new(ctx);
         let terminal_id = NodeId::new("term").expect("id");
+        let command = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned());
         bridge.send(CoreRequest::SpawnTerminal {
             id: terminal_id.clone(),
-            spec: TerminalSpec::shell(60, 12),
+            spec: TerminalSpec::command(command, Vec::new(), 60, 12),
         });
 
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -1038,15 +1063,11 @@ command = "local-agent"
             if spawned && !input_sent {
                 if let Some(spawned_at) = spawned_at {
                     if spawned_at.elapsed() >= Duration::from_millis(300) {
-                        if bridge
-                            .send(CoreRequest::TerminalInput {
-                                id: terminal_id.clone(),
-                                bytes: b"echo lms-terminal\r\n".to_vec(),
-                            })
-                            .is_ok()
-                        {
-                            input_sent = true;
-                        }
+                        bridge.send(CoreRequest::TerminalInput {
+                            id: terminal_id.clone(),
+                            bytes: b"echo lms-terminal\r\n".to_vec(),
+                        });
+                        input_sent = true;
                     }
                 }
             }
@@ -1104,6 +1125,13 @@ command = "local-agent"
         vault
             .write_text_atomic("sub/Дизайн.md", "# Дизайн\n\nТёмная тема", &registry)
             .expect("write note");
+        vault
+            .write_text_atomic(
+                ".low-multi-space/agents.toml",
+                "default_agent = \"Aider\"\ncustom = \"my-agent\"\n",
+                &registry,
+            )
+            .expect("write agents");
 
         let ctx = egui::Context::default();
         let bridge = CoreBridge::new(ctx);
@@ -1114,16 +1142,31 @@ command = "local-agent"
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && loaded.is_none() {
             for event in bridge.drain() {
-                if let CoreEvent::WorkspaceLoaded { notes, canvas, .. } = event {
-                    loaded = Some((notes, canvas));
+                if let CoreEvent::WorkspaceLoaded {
+                    notes,
+                    canvas,
+                    agents,
+                    default_agent,
+                    ..
+                } = event
+                {
+                    loaded = Some((notes, canvas, agents, default_agent));
                     break;
                 }
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let (notes, canvas) = loaded.expect("workspace loaded");
+        let (notes, canvas, agents, default_agent) = loaded.expect("workspace loaded");
         assert_eq!(notes.len(), 2);
         assert!(canvas.is_none());
+        assert_eq!(default_agent.as_deref(), Some("Aider"));
+        assert_eq!(
+            agents
+                .iter()
+                .find(|preset| preset.name == "Custom Command")
+                .map(|preset| preset.command.as_str()),
+            Some("my-agent")
+        );
 
         let mut doc = CanvasFile::default();
         doc.nodes.push(CanvasNode::new_text(
