@@ -41,6 +41,8 @@ pub enum LmsKind {
     Markdown,
     Terminal,
     Runner,
+    Trigger,
+    VaultWrite,
 }
 
 /// Edge anchor sides.
@@ -272,6 +274,22 @@ impl CanvasNode {
         node
     }
 
+    /// Workflow trigger card (`lmsKind: trigger`): manual Run/Stop.
+    pub fn new_trigger(id: NodeId, x: f64, y: f64, width: f64, height: f64) -> Self {
+        let mut node = Self::base(id, NodeType::Text, x, y, width, height);
+        node.lms_kind = Some(LmsKind::Trigger);
+        node.text = Some(String::new());
+        node
+    }
+
+    /// Workflow vault writer (`lmsKind: vault-write`).
+    pub fn new_vault_write(id: NodeId, x: f64, y: f64, width: f64, height: f64) -> Self {
+        let mut node = Self::base(id, NodeType::Text, x, y, width, height);
+        node.lms_kind = Some(LmsKind::VaultWrite);
+        node.text = Some(String::new());
+        node
+    }
+
     pub fn world_rect(&self) -> WorldRect {
         WorldRect::from_xywh(self.x, self.y, self.width, self.height)
     }
@@ -297,6 +315,14 @@ impl CanvasNode {
         self.lms_kind == Some(LmsKind::Runner)
     }
 
+    pub fn is_trigger(&self) -> bool {
+        self.lms_kind == Some(LmsKind::Trigger)
+    }
+
+    pub fn is_vault_write(&self) -> bool {
+        self.lms_kind == Some(LmsKind::VaultWrite)
+    }
+
     /// Command line stored on terminal/runner cards.
     pub fn lms_command(&self) -> Option<&str> {
         self.extra.get("lmsCommand").and_then(Value::as_str)
@@ -305,6 +331,58 @@ impl CanvasNode {
     pub fn set_lms_command(&mut self, command: impl Into<String>) {
         self.extra
             .insert("lmsCommand".to_owned(), Value::String(command.into()));
+    }
+
+    /// Input/Notepad template (`{{input}}`, `{{date}}`).
+    pub fn lms_template(&self) -> Option<&str> {
+        self.extra.get("lmsTemplate").and_then(Value::as_str)
+    }
+
+    pub fn set_lms_template(&mut self, template: impl Into<String>) {
+        self.extra
+            .insert("lmsTemplate".to_owned(), Value::String(template.into()));
+    }
+
+    /// Command timeout in seconds (CLI Agent / Shell node).
+    pub fn lms_timeout_secs(&self) -> Option<u64> {
+        self.extra.get("lmsTimeoutSec").and_then(Value::as_u64)
+    }
+
+    pub fn set_lms_timeout_secs(&mut self, seconds: u64) {
+        self.extra
+            .insert("lmsTimeoutSec".to_owned(), Value::from(seconds));
+    }
+
+    /// Vault-relative destination template of a Vault Write node.
+    pub fn lms_vault_path(&self) -> Option<&str> {
+        self.extra.get("lmsPath").and_then(Value::as_str)
+    }
+
+    pub fn set_lms_vault_path(&mut self, path: impl Into<String>) {
+        self.extra
+            .insert("lmsPath".to_owned(), Value::String(path.into()));
+    }
+
+    /// Place the written note as a card to the right of the node.
+    pub fn lms_place_card(&self) -> bool {
+        self.extra
+            .get("lmsPlaceCard")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_lms_place_card(&mut self, place: bool) {
+        self.extra
+            .insert("lmsPlaceCard".to_owned(), Value::Bool(place));
+    }
+
+    /// How a CLI node receives its input: `stdin` (default) or `file`
+    /// (`{{context_file}}` in the command line).
+    pub fn lms_context_mode(&self) -> &str {
+        self.extra
+            .get("lmsContextMode")
+            .and_then(Value::as_str)
+            .unwrap_or("stdin")
     }
 
     /// Human readable card title, derived from the node payload.
@@ -338,6 +416,12 @@ impl CanvasNode {
         }
         if self.is_runner() {
             return "Runner".to_owned();
+        }
+        if self.is_trigger() {
+            return "Trigger".to_owned();
+        }
+        if self.is_vault_write() {
+            return "Vault Write".to_owned();
         }
         match self.node_type {
             NodeType::File => self

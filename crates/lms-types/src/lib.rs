@@ -8,6 +8,7 @@ pub mod canvas;
 pub mod geom;
 pub mod ids;
 pub mod value;
+pub mod workflow;
 
 pub use canvas::{
     CanvasEdge, CanvasFile, CanvasNode, LmsKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeSide,
@@ -15,4 +16,7 @@ pub use canvas::{
 };
 pub use geom::{WorldPos, WorldRect};
 pub use ids::{IdError, NodeId};
-pub use value::NodeValue;
+pub use value::{NodeValue, NoteDocument, prompt_context_join};
+pub use workflow::{
+    NodeKind, NodePorts, PortType, incompatibility_reason, ports_compatible, ports_for,
+};

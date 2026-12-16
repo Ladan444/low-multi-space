@@ -7,4 +7,13 @@ license.workspace = true
 
 [dependencies]
 lms-types = { workspace = true }
+lms-vault = { workspace = true }
+lms-pty = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+petgraph = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
