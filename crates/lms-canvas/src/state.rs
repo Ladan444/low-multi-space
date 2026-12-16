@@ -833,37 +833,32 @@ impl CanvasState {
         None
     }
 
-    /// Draw links below the cards and register their hit areas.
+    /// Draw links below the cards and handle their hover/selection.
     ///
-    /// Links are painted before the cards so they never obscure card content,
-    /// and their hit circles are registered before the cards so a card on top
-    /// always wins the click.
+    /// Links are painted before the cards so they never obscure card content.
+    /// Hit testing is done by distance to the curve and only the hovered link
+    /// registers a widget (for the context menu), so a busy graph does not
+    /// create thousands of widgets per frame.
     fn paint_links(&mut self, ui: &mut Ui, rect: Rect) {
         if self.doc.edges.is_empty() {
             return;
         }
         let painter = ui.painter_at(rect);
         let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
-        let mut card_rects: Vec<Rect> = Vec::with_capacity(self.doc.nodes.len());
-        for node in &self.doc.nodes {
-            let screen = self.camera.world_to_screen_rect(node.world_rect(), rect);
-            if screen.intersects(rect) {
-                card_rects.push(screen);
-            }
-        }
 
-        let mut pending_select: Option<NodeId> = None;
-        let mut pending_delete: Option<NodeId> = None;
-        let mut hit_points: Vec<Pos2> = Vec::new();
-
+        let mut hover: Option<(NodeId, Pos2)> = None;
         for edge in &self.doc.edges {
             let Some(points) = self.edge_screen_points(edge, rect) else {
                 continue;
             };
             let selected = self.selected_edge.as_ref() == Some(&edge.id);
-            let hovered = pointer.is_some_and(|position| {
-                links::distance_to_curve(points, position) <= links::EDGE_HIT_DISTANCE
-            });
+            let nearest = pointer.map(|position| links::closest_point(points, position));
+            let hovered = nearest.is_some_and(|(_, distance)| distance <= links::EDGE_HIT_DISTANCE);
+            if hovered && hover.is_none() {
+                if let Some((point, _)) = nearest {
+                    hover = Some((edge.id.clone(), point));
+                }
+            }
             let color = if selected {
                 self.palette.highlight
             } else if hovered {
@@ -874,52 +869,34 @@ impl CanvasState {
             let width = if selected || hovered { 2.6 } else { 1.6 };
             links::paint_edge(&painter, points, color, width);
             links::paint_arrow(&painter, points, color);
-
-            // Hit widgets only exist while the pointer can actually touch
-            // the curve, which keeps busy graphs cheap.
-            let reachable = selected
-                || pointer.is_some_and(|position| {
-                    links::curve_bounds(points).expand(10.0).contains(position)
-                });
-            if !reachable {
-                continue;
-            }
-            links::edge_hit_points(points, &mut hit_points);
-            for (index, point) in hit_points.iter().enumerate() {
-                if card_rects
-                    .iter()
-                    .any(|card| card.expand(1.0).contains(*point))
-                {
-                    continue;
-                }
-                let response = ui.interact(
-                    Rect::from_center_size(*point, Vec2::splat(24.0)),
-                    ui.scope_id()
-                        .with(("lms-edge-hit", edge.id.as_str(), index)),
-                    Sense::click(),
-                );
-                if response.clicked() {
-                    pending_select = Some(edge.id.clone());
-                }
-                response.context_menu(|ui| {
-                    ui.label(
-                        RichText::new("Связь карточек")
-                            .small()
-                            .color(self.palette.text_weak),
-                    );
-                    ui.separator();
-                    if ui.button("Удалить связь").clicked() {
-                        pending_delete = Some(edge.id.clone());
-                        ui.close();
-                    }
-                });
-            }
         }
 
+        let Some((edge_id, point)) = hover else {
+            return;
+        };
+        let response = ui.interact(
+            Rect::from_center_size(point, Vec2::splat(26.0)),
+            ui.scope_id().with(("lms-edge-hit", edge_id.as_str())),
+            Sense::click(),
+        );
+        if response.clicked() {
+            self.select_edge(&edge_id);
+        }
+        let mut pending_delete = None;
+        response.context_menu(|ui| {
+            ui.label(
+                RichText::new("Связь карточек")
+                    .small()
+                    .color(self.palette.text_weak),
+            );
+            ui.separator();
+            if ui.button("Удалить связь").clicked() {
+                pending_delete = Some(edge_id.clone());
+                ui.close();
+            }
+        });
         if let Some(id) = pending_delete {
             self.remove_edge(&id);
-        } else if let Some(id) = pending_select {
-            self.select_edge(&id);
         }
     }
 
@@ -998,6 +975,16 @@ impl CanvasState {
                 .as_ref()
                 .is_some_and(|drag| drag.from == node.id);
             let is_drop_target = drop_target.as_ref() == Some(&node.id);
+            if is_drop_target {
+                // The whole card is the drop area, so highlight the card body
+                // and not only the port circle.
+                painter.rect_stroke(
+                    screen.expand(3.0),
+                    egui::CornerRadius::same(6),
+                    Stroke::new(2.5, self.palette.highlight),
+                    StrokeKind::Outside,
+                );
+            }
             for kind in [PortKind::Input, PortKind::Output] {
                 let center = links::port_pos(screen, kind);
                 let hovered =
@@ -1016,6 +1003,18 @@ impl CanvasState {
                     },
                     highlight,
                 );
+                // Claim the press area above the card body. Without this the
+                // 11 px the port overhangs the card would place a text caret
+                // or start a body interaction instead of a link drag.
+                let response = ui.interact(
+                    links::port_hit_rect(center),
+                    ui.scope_id()
+                        .with(("lms-port", node.id.as_str(), kind.label())),
+                    Sense::click_and_drag(),
+                );
+                if response.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::Crosshair);
+                }
                 if hovered || (is_drop_target && kind == PortKind::Input) {
                     let (align, offset) = match kind {
                         PortKind::Input => (Align2::RIGHT_CENTER, vec2(-14.0, 0.0)),
@@ -1049,7 +1048,10 @@ impl CanvasState {
         }
     }
 
-    /// Card whose input port would accept a link released at `pointer`.
+    /// Card whose body accepts a link released at `pointer`.
+    ///
+    /// The whole card is a drop target (not just the port circle): the link is
+    /// always attached to the card's input port.
     fn link_drop_target(&self, from: &NodeId, pointer: Option<Pos2>, rect: Rect) -> Option<NodeId> {
         let position = pointer?;
         self.doc.nodes.iter().find_map(|node| {
@@ -1060,10 +1062,7 @@ impl CanvasState {
             if !screen.intersects(rect) {
                 return None;
             }
-            let input = links::port_pos(screen, PortKind::Input);
-            links::port_hit_rect(input)
-                .contains(position)
-                .then(|| node.id.clone())
+            screen.contains(position).then(|| node.id.clone())
         })
     }
 
@@ -2270,7 +2269,7 @@ mod tests {
     }
 
     #[test]
-    fn link_drop_target_requires_an_input_port_on_another_card() {
+    fn link_drop_target_accepts_any_point_on_another_card() {
         let mut state = CanvasState::new();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
@@ -2279,16 +2278,71 @@ mod tests {
             .camera
             .world_to_screen_rect(state.doc.node(&b).expect("b").world_rect(), viewport);
         let input = crate::links::port_pos(b_rect, PortKind::Input);
+
+        // The port itself and the middle of the card both work.
         assert_eq!(
             state.link_drop_target(&a, Some(input), viewport),
             Some(b.clone())
         );
+        assert_eq!(
+            state.link_drop_target(&a, Some(b_rect.center()), viewport),
+            Some(b.clone())
+        );
+        // The source card never accepts its own link.
         assert_eq!(state.link_drop_target(&b, Some(input), viewport), None);
         assert_eq!(
             state.link_drop_target(&a, Some(pos2(2.0, 2.0)), viewport),
             None
         );
         assert_eq!(state.link_drop_target(&a, None, viewport), None);
+    }
+
+    #[test]
+    fn pressing_the_output_port_does_not_focus_text_or_move_the_card() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let a_rect = state
+            .camera
+            .world_to_screen_rect(state.doc.node(&a).expect("a").world_rect(), screen);
+        let output = crate::links::port_pos(a_rect, PortKind::Output);
+
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(output)],
+                press(output),
+                release(output),
+            ],
+        );
+        assert!(state.doc.edges.is_empty(), "a click is not a drag");
+        assert!(
+            ctx.memory(|memory| memory.focused()).is_none(),
+            "the port must not start text editing"
+        );
+
+        let before = state.doc.node(&a).expect("a").x;
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(output)],
+                press(output),
+                vec![egui::Event::PointerMoved(output + vec2(0.0, 70.0))],
+                vec![egui::Event::PointerMoved(output + vec2(0.0, 140.0))],
+                release(output + vec2(0.0, 140.0)),
+            ],
+        );
+        assert_eq!(
+            state.doc.node(&a).expect("a").x,
+            before,
+            "dragging from the port must not move the card"
+        );
+        assert!(state.doc.edges.is_empty(), "dropped on empty canvas");
     }
 
     #[test]
@@ -2378,12 +2432,17 @@ mod tests {
             vec![
                 vec![egui::Event::PointerMoved(output)],
                 press(output),
-                vec![egui::Event::PointerMoved(input)],
-                release(input),
+                vec![egui::Event::PointerMoved(b_rect.center())],
+                release(b_rect.center()),
             ],
         );
 
-        assert_eq!(state.doc.edges.len(), 1, "drag must create the link");
+        assert_eq!(
+            state.doc.edges.len(),
+            1,
+            "releasing anywhere on the card must create the link"
+        );
+        let _ = input;
         assert_eq!(state.doc.edges[0].from_node, a);
         assert_eq!(state.doc.edges[0].to_node, b);
         assert!(state.selected_edge_id().is_some());

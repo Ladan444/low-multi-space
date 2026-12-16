@@ -9,10 +9,13 @@ fn main() -> eframe::Result {
     )
     .init();
 
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("assets/icon.png");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1680.0, 1020.0])
             .with_min_inner_size([1120.0, 720.0])
+            .with_icon(icon)
             .with_title("LOW-MULTI-SPACE"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: eframe::WgpuConfiguration::default().with_surface_config(

@@ -146,11 +146,13 @@ impl PerfStats {
         }
         self.last_log = Some(now);
         log::info!(
-            "perf frame={:.2}ms p50={:.2}ms p95={:.2}ms update={:.2}ms redraws={}/s grid={:.2}ms cards={:.2}ms terminal={:.2}ms markdown={:.2}ms minimap={:.2}ms links={:.2}ms edges={} nodes={}/{}",
+            "perf frame={:.2}ms p50={:.2}ms p95={:.2}ms update={:.2}ms u50={:.2}ms u95={:.2}ms redraws={}/s grid={:.2}ms cards={:.2}ms terminal={:.2}ms markdown={:.2}ms minimap={:.2}ms links={:.2}ms edges={} nodes={}/{}",
             self.last_frame_ms,
             Self::percentile(&self.frame_ms, 0.50),
             Self::percentile(&self.frame_ms, 0.95),
             self.last_update_ms,
+            Self::percentile(&self.update_ms, 0.50),
+            Self::percentile(&self.update_ms, 0.95),
             self.redraws_per_sec(),
             stats.grid_ms,
             stats.cards_ms,
@@ -399,7 +401,22 @@ impl LmsApp {
         }
     }
 
+    fn apply_terminal_snapshot(&mut self, id: NodeId, snapshot: lms_pty::TerminalSnapshot) {
+        self.state.set_terminal_snapshot(&id, snapshot);
+        if let Some(index) = self
+            .pending_terminal_input
+            .iter()
+            .position(|(pending, _)| pending == &id)
+        {
+            let (_, bytes) = self.pending_terminal_input.remove(index);
+            self.core.send(CoreRequest::TerminalInput { id, bytes });
+        }
+    }
+
     fn poll_core(&mut self) {
+        for (id, snapshot) in self.core.take_terminal_snapshots() {
+            self.apply_terminal_snapshot(id, snapshot);
+        }
         for event in self.core.drain() {
             match event {
                 CoreEvent::WorkspaceLoaded {
@@ -448,18 +465,16 @@ impl LmsApp {
                         None => "PTY запущен".to_owned(),
                     };
                 }
-                CoreEvent::TerminalSnapshot { id, snapshot } => {
-                    self.state.set_terminal_snapshot(&id, snapshot);
-                    if let Some(index) = self
-                        .pending_terminal_input
-                        .iter()
-                        .position(|(pending, _)| pending == &id)
-                    {
-                        let (_, bytes) = self.pending_terminal_input.remove(index);
-                        self.core.send(CoreRequest::TerminalInput { id, bytes });
-                    }
+                CoreEvent::TerminalSnapshotsReady => {
+                    // Frames live in the coalescing inbox and are applied at
+                    // the start of every frame; the wake-up only repaints.
                 }
                 CoreEvent::TerminalExited { id, code } => {
+                    // Apply the final frame before reporting the exit, so the
+                    // last screen contents can never be lost.
+                    if let Some(snapshot) = self.core.take_terminal_snapshot(&id) {
+                        self.apply_terminal_snapshot(id.clone(), snapshot);
+                    }
                     self.state.set_terminal_exited(&id, code);
                     self.status = match code {
                         Some(code) => format!("PTY завершён · код {code}"),
@@ -1494,8 +1509,16 @@ impl LmsApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let stats = self.state.stats;
+                // Idle apps repaint a couple of times per second; showing the
+                // instantaneous frame interval there would read as "2 FPS".
+                let redraws = self.perf.redraws_per_sec();
+                let fps = if redraws >= 10 {
+                    format!("{:.0} FPS", self.perf.fps().max(0.0))
+                } else {
+                    "—".to_owned()
+                };
                 ui.label(
-                    RichText::new(format!("{:.0} FPS", self.perf.fps().max(0.0)))
+                    RichText::new(fps)
                         .small()
                         .monospace()
                         .color(palette.text_faint),

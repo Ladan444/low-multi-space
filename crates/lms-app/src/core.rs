@@ -8,9 +8,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use egui::Context;
@@ -143,10 +144,8 @@ pub enum CoreEvent {
         id: NodeId,
         pid: Option<u32>,
     },
-    TerminalSnapshot {
-        id: NodeId,
-        snapshot: TerminalSnapshot,
-    },
+    /// A coalesced terminal frame is waiting in the [`SnapshotInbox`].
+    TerminalSnapshotsReady,
     TerminalExited {
         id: NodeId,
         code: Option<u32>,
@@ -194,6 +193,67 @@ pub struct CoreBridge {
     startup_error: Option<String>,
     terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
     runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>>,
+    snapshots: Arc<SnapshotInbox>,
+}
+
+/// Latest terminal frame per card, shared by the PTY reader threads and the UI.
+///
+/// One 80x24 frame is roughly 40 KB and a flooded PTY emits frames every
+/// ~33 ms. Pushing frames through the bounded event channel would let a stalled
+/// UI (minimised window) fill it with stale frames, silently lose the final one
+/// and keep up to ~160 MB of them in memory. Instead the latest frame per card
+/// lives here and the channel only carries a tiny wake-up event.
+#[derive(Debug, Default)]
+pub struct SnapshotInbox {
+    frames: Mutex<HashMap<NodeId, TerminalSnapshot>>,
+    wake_pending: AtomicBool,
+    replaced: AtomicU64,
+}
+
+impl SnapshotInbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Store the newest frame. Returns `true` when the caller should push a
+    /// [`CoreEvent::TerminalSnapshotsReady`] wake-up event.
+    pub fn push(&self, id: NodeId, snapshot: TerminalSnapshot) -> bool {
+        let previous = match self.frames.lock() {
+            Ok(mut frames) => frames.insert(id, snapshot),
+            Err(poisoned) => poisoned.into_inner().insert(id, snapshot),
+        };
+        if previous.is_some() {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+        }
+        !self.wake_pending.swap(true, Ordering::AcqRel)
+    }
+
+    /// Allow the next push to send a wake-up event again after a failed send.
+    pub fn clear_wake(&self) {
+        self.wake_pending.store(false, Ordering::Release);
+    }
+
+    /// Take every pending frame; called at the start of the UI frame.
+    pub fn take(&self) -> Vec<(NodeId, TerminalSnapshot)> {
+        self.wake_pending.store(false, Ordering::Release);
+        let skipped = self.replaced.swap(0, Ordering::Relaxed);
+        if skipped > 0 {
+            log::debug!("terminal snapshots coalesced: {skipped} stale frame(s) skipped");
+        }
+        let frames = match self.frames.lock() {
+            Ok(mut frames) => frames.drain().collect(),
+            Err(poisoned) => poisoned.into_inner().drain().collect(),
+        };
+        frames
+    }
+
+    /// Take the pending frame of a single card (used before reporting exit).
+    pub fn take_one(&self, id: &NodeId) -> Option<TerminalSnapshot> {
+        match self.frames.lock() {
+            Ok(mut frames) => frames.remove(id),
+            Err(poisoned) => poisoned.into_inner().remove(id),
+        }
+    }
 }
 
 impl CoreBridge {
@@ -207,6 +267,7 @@ impl CoreBridge {
         let runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let bus = WorkflowBus::new(64);
+        let snapshots: Arc<SnapshotInbox> = Arc::new(SnapshotInbox::new());
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -229,6 +290,7 @@ impl CoreBridge {
                     startup_error: Some(format!("Tokio runtime: {error}")),
                     terminals,
                     runners,
+                    snapshots,
                 };
             }
         };
@@ -241,6 +303,7 @@ impl CoreBridge {
         let thread_terminals = Arc::clone(&terminals);
         let thread_runners = Arc::clone(&runners);
         let thread_bus = bus.clone();
+        let thread_snapshots = Arc::clone(&snapshots);
         let dispatcher = std::thread::Builder::new()
             .name("lms-core-dispatch".to_owned())
             .spawn(move || {
@@ -258,6 +321,7 @@ impl CoreBridge {
                         Arc::clone(&thread_terminals),
                         Arc::clone(&thread_runners),
                         thread_bus.clone(),
+                        Arc::clone(&thread_snapshots),
                     );
                 }
             });
@@ -278,6 +342,7 @@ impl CoreBridge {
             startup_error,
             terminals,
             runners,
+            snapshots,
         }
     }
 
@@ -303,6 +368,17 @@ impl CoreBridge {
     /// Drain all completed events for this frame.
     pub fn drain(&self) -> Vec<CoreEvent> {
         self.events.try_iter().collect()
+    }
+
+    /// Take every terminal frame that was coalesced since the last call.
+    pub fn take_terminal_snapshots(&self) -> Vec<(NodeId, TerminalSnapshot)> {
+        self.snapshots.take()
+    }
+
+    /// Take the pending frame of one terminal (used right before reporting
+    /// exit, so the final frame can never be lost).
+    pub fn take_terminal_snapshot(&self, id: &NodeId) -> Option<TerminalSnapshot> {
+        self.snapshots.take_one(id)
     }
 }
 
@@ -338,11 +414,12 @@ fn spawn_request(
     terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
     runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>>,
     bus: WorkflowBus,
+    snapshots: Arc<SnapshotInbox>,
 ) {
     handle.spawn(async move {
         match request {
             CoreRequest::SpawnTerminal { id, spec } => {
-                spawn_terminal_session(id, spec, terminals, events, repaint).await;
+                spawn_terminal_session(id, spec, terminals, events, repaint, snapshots).await;
             }
             CoreRequest::TerminalInput { id, bytes } => {
                 let session = terminal_session(&terminals, &id);
@@ -419,14 +496,14 @@ fn spawn_request(
 fn send_event(events: &Sender<CoreEvent>, repaint: &Context, event: CoreEvent) {
     let streaming = matches!(
         &event,
-        CoreEvent::TerminalSnapshot { .. }
-            | CoreEvent::RunnerStdout { .. }
-            | CoreEvent::RunnerStderr { .. }
+        CoreEvent::RunnerStdout { .. } | CoreEvent::RunnerStderr { .. }
     );
     match events.try_send(event) {
         Ok(()) => repaint.request_repaint(),
         Err(TrySendError::Full(event)) => {
-            if !streaming {
+            if streaming {
+                log_streaming_drop();
+            } else {
                 // Critical events (save/exit/error) must not be dropped. The
                 // bounded queue is drained by the UI every frame.
                 if events.send(event).is_ok() {
@@ -435,6 +512,47 @@ fn send_event(events: &Sender<CoreEvent>, repaint: &Context, event: CoreEvent) {
             }
         }
         Err(TrySendError::Disconnected(_)) => {}
+    }
+}
+
+/// Push a wake-up for coalesced terminal frames. Returns `false` when the
+/// channel is full, so the producer can retry on the next frame.
+fn wake_snapshot(events: &Sender<CoreEvent>, repaint: &Context) -> bool {
+    match events.try_send(CoreEvent::TerminalSnapshotsReady) {
+        Ok(()) => {
+            repaint.request_repaint();
+            true
+        }
+        Err(TrySendError::Full(_)) => {
+            log_streaming_drop();
+            false
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
+/// Rate-limited log for dropped live-stream events (stdout lines, wake-ups).
+fn log_streaming_drop() {
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    let now_ms = START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let last = LAST_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) >= 1_000
+        && LAST_LOG_MS
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        log::warn!(
+            "core event queue full: {} live-stream event(s) dropped so far",
+            DROPPED.load(Ordering::Relaxed)
+        );
     }
 }
 
@@ -451,6 +569,7 @@ async fn spawn_terminal_session(
     terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
     events: Sender<CoreEvent>,
     repaint: Context,
+    snapshots: Arc<SnapshotInbox>,
 ) {
     let existing = terminals.lock().ok().and_then(|mut map| map.remove(&id));
     if let Some(existing) = existing {
@@ -460,14 +579,20 @@ async fn spawn_terminal_session(
     let sink_events = events.clone();
     let sink_repaint = repaint.clone();
     let sink_id = id.clone();
+    let sink_snapshots = Arc::clone(&snapshots);
     let sink: TerminalEventSink = Arc::new(move |event| {
-        // Invoked on the PTY reader/wait threads. `send_event` performs the
-        // non-blocking channel send and `request_repaint()`.
+        // Invoked on the PTY reader/wait threads. Snapshots are coalesced in
+        // the inbox; everything else travels as a regular event.
         let core_event = match event {
-            TerminalEvent::Snapshot(snapshot) => CoreEvent::TerminalSnapshot {
-                id: sink_id.clone(),
-                snapshot,
-            },
+            TerminalEvent::Snapshot(snapshot) => {
+                if sink_snapshots.push(sink_id.clone(), snapshot)
+                    && !wake_snapshot(&sink_events, &sink_repaint)
+                {
+                    // Let the next snapshot try to wake the UI again.
+                    sink_snapshots.clear_wake();
+                }
+                return;
+            }
             TerminalEvent::Exited { code } => CoreEvent::TerminalExited {
                 id: sink_id.clone(),
                 code,
@@ -989,6 +1114,96 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_inbox_keeps_only_the_newest_frame_per_card() {
+        let inbox = SnapshotInbox::new();
+        let a = NodeId::new("a").expect("id");
+        let b = NodeId::new("b").expect("id");
+        assert!(inbox.push(a.clone(), TerminalSnapshot::empty(4, 2)));
+        assert!(!inbox.push(a.clone(), TerminalSnapshot::empty(5, 3)));
+        assert!(
+            !inbox.push(b.clone(), TerminalSnapshot::empty(6, 4)),
+            "wake is already pending"
+        );
+
+        let frames = inbox.take();
+        assert_eq!(frames.len(), 2, "one frame per card");
+        let frame_a = frames
+            .iter()
+            .find(|(id, _)| id == &a)
+            .map(|(_, snapshot)| snapshot)
+            .expect("frame a");
+        assert_eq!((frame_a.cols, frame_a.rows), (5, 3), "newest frame wins");
+        assert!(inbox.take().is_empty(), "queue is drained");
+    }
+
+    #[test]
+    fn snapshot_wake_is_emitted_once_until_drained() {
+        let inbox = SnapshotInbox::new();
+        let id = NodeId::new("wake").expect("id");
+        assert!(inbox.push(id.clone(), TerminalSnapshot::empty(2, 2)));
+        assert!(!inbox.push(id.clone(), TerminalSnapshot::empty(2, 2)));
+        let _ = inbox.take();
+        assert!(inbox.push(id, TerminalSnapshot::empty(2, 2)), "wake again");
+        // A failed wake send must be recoverable.
+        inbox.clear_wake();
+        assert!(inbox.push(
+            NodeId::new("wake2").expect("id"),
+            TerminalSnapshot::empty(2, 2)
+        ));
+    }
+
+    #[test]
+    fn terminal_exit_keeps_the_final_frame() {
+        let ctx = egui::Context::default();
+        let bridge = CoreBridge::new(ctx);
+        let id = NodeId::new("term-final").expect("id");
+        let command = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned());
+        bridge.send(CoreRequest::SpawnTerminal {
+            id: id.clone(),
+            spec: TerminalSpec::command(
+                command,
+                vec!["/C".to_owned(), "echo lms-final-frame".to_owned()],
+                60,
+                12,
+            ),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut exited = false;
+        let mut last_frame = String::new();
+        while Instant::now() < deadline && !exited {
+            for (frame_id, snapshot) in bridge.take_terminal_snapshots() {
+                if frame_id == id {
+                    last_frame = snapshot.plain_text();
+                }
+            }
+            for event in bridge.drain() {
+                if let CoreEvent::TerminalExited {
+                    id: event_id, code, ..
+                } = event
+                {
+                    if event_id == id {
+                        exited = true;
+                        assert_eq!(code, Some(0), "echo must succeed");
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(exited, "terminal did not report exit");
+
+        // A frame pushed after the last drain must still be available when the
+        // exit is processed, otherwise the screen would keep stale output.
+        if let Some(snapshot) = bridge.take_terminal_snapshot(&id) {
+            last_frame = snapshot.plain_text();
+        }
+        assert!(
+            last_frame.contains("lms-final-frame"),
+            "final frame lost: {last_frame:?}"
+        );
+    }
+
+    #[test]
     fn agents_toml_overrides_and_extends_presets() {
         let config = r#"
 default_shell = "pwsh"
@@ -1059,16 +1274,16 @@ command = "local-agent"
         let mut saw_output = false;
         let mut terminal_error: Option<String> = None;
         while Instant::now() < deadline && !saw_output && terminal_error.is_none() {
+            for (id, snapshot) in bridge.take_terminal_snapshots() {
+                if id == terminal_id && snapshot.plain_text().contains("lms-terminal") {
+                    saw_output = true;
+                }
+            }
             for event in bridge.drain() {
                 match event {
                     CoreEvent::TerminalSpawned { id, .. } if id == terminal_id => {
                         spawned = true;
                         spawned_at = Some(Instant::now());
-                    }
-                    CoreEvent::TerminalSnapshot { id, snapshot } if id == terminal_id => {
-                        if snapshot.plain_text().contains("lms-terminal") {
-                            saw_output = true;
-                        }
                     }
                     CoreEvent::TerminalError { message, .. } => {
                         terminal_error = Some(message);

@@ -112,6 +112,19 @@ pub fn distance_to_curve(points: [Pos2; 4], point: Pos2) -> f32 {
     best
 }
 
+/// Nearest sampled point on the curve and the distance to it.
+pub fn closest_point(points: [Pos2; 4], point: Pos2) -> (Pos2, f32) {
+    let mut best = (points[0], f32::INFINITY);
+    for step in 0..=CURVE_SEGMENTS {
+        let candidate = cubic_at(points, step as f32 / CURVE_SEGMENTS as f32);
+        let distance = (point - candidate).length();
+        if distance < best.1 {
+            best = (candidate, distance);
+        }
+    }
+    best
+}
+
 fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let length_sq = ab.length_sq();
@@ -121,32 +134,6 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     let t = ((point - a).dot(ab) / length_sq).clamp(0.0, 1.0);
     let projection = a + ab * t;
     (point - projection).length()
-}
-
-/// Screen positions used to hit test a link, spaced along the curve.
-pub fn edge_hit_points(points: [Pos2; 4], out: &mut Vec<Pos2>) {
-    out.clear();
-    let mut length = 0.0;
-    let mut previous = points[0];
-    for step in 1..=12 {
-        let current = cubic_at(points, step as f32 / 12.0);
-        length += (current - previous).length();
-        previous = current;
-    }
-    let count = ((length / 18.0).ceil() as usize).clamp(2, 64);
-    for step in 0..=count {
-        out.push(cubic_at(points, step as f32 / count as f32));
-    }
-}
-
-/// Bounding box of the whole curve, used to skip hit testing for links the
-/// pointer cannot possibly touch.
-pub fn curve_bounds(points: [Pos2; 4]) -> Rect {
-    let mut bounds = Rect::from_two_pos(points[0], points[3]);
-    for step in 1..12 {
-        bounds.extend_with(cubic_at(points, step as f32 / 12.0));
-    }
-    bounds
 }
 
 pub fn paint_edge(painter: &Painter, points: [Pos2; 4], color: Color32, width: f32) {
@@ -251,6 +238,20 @@ mod tests {
         assert!(distance_to_curve(points, on_curve) < 0.5);
         assert!(distance_to_curve(points, pos2(100.0, 40.0)) > EDGE_HIT_DISTANCE);
         assert!(distance_to_curve(points, pos2(100.0, 4.0)) < EDGE_HIT_DISTANCE);
+    }
+
+    #[test]
+    fn closest_point_finds_the_curve_sample() {
+        let from = pos2(0.0, 0.0);
+        let to = pos2(200.0, 0.0);
+        let points = curve_points(from, to);
+        let middle = cubic_at(points, 0.5);
+        let (nearest, distance) = closest_point(points, middle + Vec2::new(0.0, 6.0));
+        assert!(distance <= 6.5, "{distance}");
+        assert!(
+            (nearest - middle).length() <= 12.0,
+            "{nearest:?} vs {middle:?}"
+        );
     }
 
     #[test]
