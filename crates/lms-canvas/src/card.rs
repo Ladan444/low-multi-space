@@ -119,6 +119,35 @@ impl Default for RunnerRuntime {
     }
 }
 
+/// Workflow status shown on a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardWorkflowState {
+    #[default]
+    Idle,
+    Running,
+    Success,
+    Error,
+}
+
+impl CardWorkflowState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Running => "Running",
+            Self::Success => "Done",
+            Self::Error => "Error",
+        }
+    }
+}
+
+/// Last workflow run of a card (not part of the `.canvas` document).
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowView {
+    pub state: CardWorkflowState,
+    pub message: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
 /// Per-node UI state that is not part of the `.canvas` document.
 #[derive(Debug, Clone)]
 pub struct CardRuntime {
@@ -131,6 +160,7 @@ pub struct CardRuntime {
     pub dirty: bool,
     pub terminal: TerminalView,
     pub runner: RunnerRuntime,
+    pub workflow: WorkflowView,
 }
 
 impl CardRuntime {
@@ -150,6 +180,7 @@ impl CardRuntime {
                     .unwrap_or_else(|| "echo hello".to_owned()),
                 ..RunnerRuntime::default()
             },
+            workflow: WorkflowView::default(),
         }
     }
 }
@@ -187,6 +218,8 @@ pub struct CardOutcome {
     pub terminal_preset: Option<String>,
     pub send_to_agent: bool,
     pub menu: Option<CardMenuCommand>,
+    pub workflow_run: bool,
+    pub workflow_stop: bool,
 }
 
 /// Render a single card and report interactions.
@@ -297,13 +330,36 @@ pub fn show_card(
         header.left() + stripe_width + (10.0 * zoom).max(6.0),
         header.center().y,
     );
-    painter.with_clip_rect(header).text(
-        title_pos,
-        Align2::LEFT_CENTER,
-        title,
-        title_font,
+    let title_galley =
+        painter
+            .with_clip_rect(header)
+            .layout_no_wrap(title, title_font.clone(), palette.text);
+    let title_height = title_galley.size().y;
+    let title_y = header.center().y - title_height * 0.5;
+    painter.with_clip_rect(header).galley(
+        pos2(title_pos.x, title_y),
+        title_galley.clone(),
         palette.text,
     );
+
+    // Workflow status chip right after the title, so every workflow card shows
+    // its last run without extra chrome.
+    if let Some(state) = workflow_chip(node, runtime, palette) {
+        let (label, color) = state;
+        let suffix = painter.with_clip_rect(header).layout_no_wrap(
+            format!("· {label}"),
+            FontId::proportional((title_font.size * 0.82).max(6.0)),
+            color,
+        );
+        painter.with_clip_rect(header).galley(
+            pos2(
+                title_pos.x + title_galley.size().x + 6.0 * zoom.max(0.6),
+                header.center().y - suffix.size().y * 0.5,
+            ),
+            suffix,
+            color,
+        );
+    }
 
     let mut outcome = CardOutcome::default();
     let space_down = ui.input(|i| i.key_down(egui::Key::Space));
@@ -523,7 +579,13 @@ pub fn show_card(
         child.style_mut().visuals.text_edit_bg_color = Some(Color32::TRANSPARENT);
         child.style_mut().visuals.extreme_bg_color = Color32::TRANSPARENT;
 
-        if node.is_terminal() {
+        if node.is_trigger() {
+            show_trigger(&mut child, runtime, palette, &mut outcome);
+        } else if node.is_vault_write() {
+            if show_vault_write(&mut child, node, runtime, palette) {
+                outcome.changed_node_text = true;
+            }
+        } else if node.is_terminal() {
             show_terminal(
                 &mut child,
                 &painter,
@@ -732,6 +794,112 @@ fn terminal_menu_items(ui: &mut Ui, command: &mut Option<CardMenuCommand>) {
 /// invalidates the terminal/markdown caches continuously.
 fn quantize_font(px: f32) -> f32 {
     (px.clamp(5.0, 96.0) * 2.0).round() / 2.0
+}
+
+/// Status chip shown after the title of workflow cards.
+fn workflow_chip(
+    node: &CanvasNode,
+    runtime: &CardRuntime,
+    palette: &Palette,
+) -> Option<(String, Color32)> {
+    lms_types::ports_for(node)?;
+    let state = runtime.workflow.state;
+    let color = match state {
+        CardWorkflowState::Idle => palette.text_faint,
+        CardWorkflowState::Running => palette.accent,
+        CardWorkflowState::Success => palette.accent_terminal,
+        CardWorkflowState::Error => palette.accent_scratch,
+    };
+    let mut label = state.label().to_owned();
+    match state {
+        CardWorkflowState::Success => {
+            if let Some(ms) = runtime.workflow.duration_ms {
+                label = format!("{label} · {ms} ms");
+            }
+        }
+        CardWorkflowState::Error => {
+            if let Some(message) = &runtime.workflow.message {
+                let short: String = message.chars().take(36).collect();
+                label = format!("{label}: {short}");
+            }
+        }
+        _ => {}
+    }
+    Some((label, color))
+}
+
+/// Trigger body: manual Run/Stop plus the last status.
+fn show_trigger(ui: &mut Ui, runtime: &CardRuntime, palette: &Palette, outcome: &mut CardOutcome) {
+    let running = runtime.workflow.state == CardWorkflowState::Running;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!running, egui::Button::new("Run"))
+            .on_hover_text("Запустить подграф от этого триггера")
+            .clicked()
+        {
+            outcome.workflow_run = true;
+        }
+        if ui
+            .add_enabled(running, egui::Button::new("Stop"))
+            .on_hover_text("Отменить прогон и убить дочерние процессы")
+            .clicked()
+        {
+            outcome.workflow_stop = true;
+        }
+    });
+    ui.label(
+        RichText::new(format!("Статус: {}", runtime.workflow.state.label()))
+            .small()
+            .color(palette.text_weak),
+    );
+    if let Some(message) = &runtime.workflow.message {
+        ui.label(
+            RichText::new(message.chars().take(160).collect::<String>())
+                .small()
+                .color(palette.accent_scratch),
+        );
+    }
+}
+
+/// Vault Write body: destination template and the card placement option.
+fn show_vault_write(
+    ui: &mut Ui,
+    node: &mut CanvasNode,
+    runtime: &CardRuntime,
+    palette: &Palette,
+) -> bool {
+    let mut changed = false;
+    ui.label(
+        RichText::new("Путь в vault")
+            .small()
+            .color(palette.text_weak),
+    );
+    let mut path = node.lms_vault_path().unwrap_or("").to_owned();
+    let edit = ui.add(
+        TextEdit::singleline(&mut path)
+            .desired_width(f32::INFINITY)
+            .hint_text("inbox/{{date}} note.md"),
+    );
+    if edit.changed() {
+        node.set_lms_vault_path(path);
+        changed = true;
+    }
+    let mut place = node.lms_place_card();
+    if ui
+        .checkbox(&mut place, RichText::new("Карточка справа").small())
+        .changed()
+    {
+        node.set_lms_place_card(place);
+        changed = true;
+    }
+    if let Some(message) = &runtime.workflow.message {
+        ui.label(
+            RichText::new(message.chars().take(160).collect::<String>())
+                .small()
+                .color(palette.accent_scratch),
+        );
+    }
+    changed
 }
 
 fn apply_zoom(ui: &mut Ui, zoom: f32) {

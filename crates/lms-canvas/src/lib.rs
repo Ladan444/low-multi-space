@@ -14,7 +14,10 @@ mod palette;
 mod state;
 
 pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM};
-pub use card::{CardMenuCommand, CardMode, CardOutcome, CardRuntime, RunnerRuntime, TerminalView};
+pub use card::{
+    CardMenuCommand, CardMode, CardOutcome, CardRuntime, CardWorkflowState, RunnerRuntime,
+    TerminalView, WorkflowView,
+};
 pub use grid::{GridSpec, dot_budget, grid_for_zoom};
 pub use links::{PortKind, curve_points, distance_to_curve, port_pos};
 pub use lod::{LOD_ONE_ZOOM, LOD_TWO_ZOOM, Lod};

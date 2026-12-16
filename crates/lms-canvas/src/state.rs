@@ -66,6 +66,18 @@ pub enum CanvasRequest {
         source: NodeId,
         text: String,
     },
+    /// Start a workflow run from a Trigger card.
+    WorkflowRun {
+        trigger: NodeId,
+    },
+    /// Cancel the run started by this Trigger.
+    WorkflowStop {
+        trigger: NodeId,
+    },
+    /// Insert the built-in demo pipeline (Trigger → Input → CLI → Vault Write).
+    InsertDemoWorkflow {
+        at: WorldPos,
+    },
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -121,6 +133,7 @@ pub struct CanvasState {
     pending_paste: Option<(NodeId, Instant)>,
     edge_drag: Option<EdgeDrag>,
     selected_edge: Option<NodeId>,
+    notice: Option<String>,
 }
 
 /// In-progress link drag from an output port.
@@ -169,6 +182,7 @@ impl CanvasState {
             pending_paste: None,
             edge_drag: None,
             selected_edge: None,
+            notice: None,
         }
     }
 
@@ -633,17 +647,22 @@ impl CanvasState {
 
     /// Create a link between an output port and an input port.
     ///
-    /// Returns the new edge id, or `None` for invalid links (same card,
-    /// groups, duplicates). Links are stored with the Obsidian `fromSide` /
-    /// `toSide` fields plus an `lms` object that records the port contract.
-    pub fn connect_ports(&mut self, from: &NodeId, to: &NodeId) -> Option<NodeId> {
+    /// Links are stored with the Obsidian `fromSide` / `toSide` fields plus an
+    /// `lms` object that records the port contract. Workflow cards are also
+    /// checked for port compatibility and for cycles; a rejected link returns
+    /// the reason so the UI can show it.
+    pub fn connect_ports(&mut self, from: &NodeId, to: &NodeId) -> Result<NodeId, String> {
         if from == to {
-            return None;
+            return Err("Нельзя связать карточку с собой".to_owned());
         }
-        let from_node = self.doc.node(from)?;
-        let to_node = self.doc.node(to)?;
+        let Some(from_node) = self.doc.node(from) else {
+            return Err("Карточка-источник не найдена".to_owned());
+        };
+        let Some(to_node) = self.doc.node(to) else {
+            return Err("Карточка-приёмник не найдена".to_owned());
+        };
         if from_node.node_type == NodeType::Group || to_node.node_type == NodeType::Group {
-            return None;
+            return Err("Группы не участвуют в связях".to_owned());
         }
         if self
             .doc
@@ -651,7 +670,20 @@ impl CanvasState {
             .iter()
             .any(|edge| &edge.from_node == from && &edge.to_node == to)
         {
-            return None;
+            return Err("Такая связь уже есть".to_owned());
+        }
+        // Port types are enforced only between workflow cards; links to a
+        // terminal stay visual and are not validated.
+        if let (Some(from_ports), Some(to_ports)) = (
+            lms_types::ports_for(from_node),
+            lms_types::ports_for(to_node),
+        ) {
+            if !lms_types::ports_compatible(&from_ports, &to_ports) {
+                return Err(lms_types::incompatibility_reason(&from_ports, &to_ports));
+            }
+            if self.would_create_cycle(from, to) {
+                return Err("Связь создала бы цикл (Loop Node появится в A2)".to_owned());
+            }
         }
         let id = NodeId::new_random();
         let mut edge = CanvasEdge::new(id.clone(), from.clone(), to.clone());
@@ -669,7 +701,66 @@ impl CanvasState {
         self.selected_edge = Some(id.clone());
         self.selection.clear();
         self.dirty = true;
-        Some(id)
+        Ok(id)
+    }
+
+    /// Would `from → to` close a cycle among workflow cards?
+    fn would_create_cycle(&self, from: &NodeId, to: &NodeId) -> bool {
+        let is_workflow = |id: &NodeId| {
+            self.doc
+                .node(id)
+                .is_some_and(|node| lms_types::ports_for(node).is_some())
+        };
+        let mut stack = vec![to.clone()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(current) = stack.pop() {
+            if &current == from {
+                return true;
+            }
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            for edge in &self.doc.edges {
+                if &edge.from_node != &current {
+                    continue;
+                }
+                if !is_workflow(&edge.from_node) || !is_workflow(&edge.to_node) {
+                    continue;
+                }
+                stack.push(edge.to_node.clone());
+            }
+        }
+        false
+    }
+
+    /// Status of a card's last workflow run (UI only, never persisted).
+    pub fn set_workflow_state(
+        &mut self,
+        id: &NodeId,
+        state: card::CardWorkflowState,
+        message: Option<String>,
+        duration_ms: Option<u64>,
+    ) {
+        if let Some(runtime) = self.runtime.get_mut(id) {
+            runtime.workflow.state = state;
+            runtime.workflow.message = message;
+            runtime.workflow.duration_ms = duration_ms;
+        }
+    }
+
+    /// Drop "Running" markers after a run ends without a final report for a
+    /// node (external cancel, failed sibling).
+    pub fn clear_workflow_running(&mut self) {
+        for runtime in self.runtime.values_mut() {
+            if runtime.workflow.state == card::CardWorkflowState::Running {
+                runtime.workflow.state = card::CardWorkflowState::Idle;
+            }
+        }
+    }
+
+    /// Take a pending user-facing notice (rejected link, run error, ...).
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     pub fn remove_edge(&mut self, id: &NodeId) -> bool {
@@ -944,7 +1035,9 @@ impl CanvasState {
             if primary_released {
                 if let Some(drag) = self.edge_drag.take() {
                     if let Some(to) = self.link_drop_target(&drag.from, pointer, rect) {
-                        self.connect_ports(&drag.from, &to);
+                        if let Err(reason) = self.connect_ports(&drag.from, &to) {
+                            self.notice = Some(reason);
+                        }
                     }
                 }
             } else {
@@ -1443,6 +1536,16 @@ impl CanvasState {
                 ui.close();
             }
             ui.separator();
+            if ui
+                .button("Демо-воркфлоу")
+                .on_hover_text("Trigger → Input → CLI Agent/Shell → Vault Write")
+                .clicked()
+            {
+                self.requests
+                    .push(CanvasRequest::InsertDemoWorkflow { at: world });
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Выбрать всё").clicked() {
                 self.select_all();
                 ui.close();
@@ -1649,6 +1752,16 @@ impl CanvasState {
                 }
                 if outcome.runner_command_changed {
                     runner_command_update = Some((id.clone(), runtime.runner.command.clone()));
+                }
+                if outcome.workflow_run {
+                    self.requests.push(CanvasRequest::WorkflowRun {
+                        trigger: id.clone(),
+                    });
+                }
+                if outcome.workflow_stop {
+                    self.requests.push(CanvasRequest::WorkflowStop {
+                        trigger: id.clone(),
+                    });
                 }
             }
 
@@ -2225,9 +2338,46 @@ mod tests {
         assert!(state.take_dirty());
 
         // Self links, duplicates and group targets are rejected.
-        assert!(state.connect_ports(&a, &a).is_none());
-        assert!(state.connect_ports(&a, &b).is_none());
+        assert!(state.connect_ports(&a, &a).is_err());
+        assert!(state.connect_ports(&a, &b).is_err());
         assert_eq!(state.doc.edges.len(), 1);
+    }
+
+    #[test]
+    fn incompatible_ports_and_cycles_are_rejected_by_the_canvas() {
+        let mut state = CanvasState::new();
+        let trigger = state.add_card(
+            CanvasNode::new_trigger(NodeId::new_random(), 0.0, 0.0, 200.0, 120.0),
+            false,
+        );
+        let write = state.add_card(
+            CanvasNode::new_vault_write(NodeId::new_random(), 800.0, 0.0, 300.0, 200.0),
+            false,
+        );
+        let reason = state
+            .connect_ports(&trigger, &write)
+            .expect_err("trigger cannot feed text");
+        assert!(
+            reason.contains("Trigger") && reason.contains("Vault Write"),
+            "{reason}"
+        );
+
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        state.connect_ports(&a, &b).expect("a -> b");
+        let reason = state.connect_ports(&b, &a).expect_err("cycle");
+        assert!(reason.contains("цикл"), "{reason}");
+        assert_eq!(state.doc.edges.len(), 1);
+    }
+
+    #[test]
+    fn workflow_state_is_stored_per_card() {
+        let mut state = CanvasState::new();
+        let id = state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        state.set_workflow_state(&id, card::CardWorkflowState::Success, None, Some(120));
+        let runtime = state.runtime.get(&id).expect("runtime");
+        assert_eq!(runtime.workflow.state, card::CardWorkflowState::Success);
+        assert_eq!(runtime.workflow.duration_ms, Some(120));
     }
 
     #[test]

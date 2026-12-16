@@ -21,6 +21,7 @@ eframe = { workspace = true }
 egui = { workspace = true }
 egui_commonmark = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 crossbeam-channel = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }

@@ -12,9 +12,9 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, Ui, Vec2, WidgetText,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use lms_canvas::{CanvasRequest, CanvasState, Palette, minimap};
+use lms_canvas::{CanvasRequest, CanvasState, CardWorkflowState, Palette, minimap};
 use lms_pty::TerminalSpec;
-use lms_types::{CanvasFile, CanvasNode, NodeId, WorldRect};
+use lms_types::{CanvasFile, CanvasNode, NodeId, WorldPos, WorldRect};
 use lms_vault::{IndexEntry, SearchHit, Vault, VaultWatcher, WatcherSignal};
 
 use crate::core::{
@@ -56,6 +56,9 @@ pub struct LmsApp {
     pending_terminal_input: Vec<(NodeId, Vec<u8>)>,
     perf: PerfStats,
     perf_pan: bool,
+    /// `LMS_WORKFLOW_AUTORUN=<trigger id>` starts one run after the workspace
+    /// loads; used for budget measurements and headless smoke tests.
+    autorun_trigger: Option<String>,
 }
 
 struct PerfStats {
@@ -398,6 +401,7 @@ impl LmsApp {
             pending_terminal_input: Vec::new(),
             perf: PerfStats::default(),
             perf_pan: std::env::var_os("LMS_PERF_PAN").is_some(),
+            autorun_trigger: std::env::var("LMS_WORKFLOW_AUTORUN").ok(),
         }
     }
 
@@ -513,6 +517,59 @@ impl LmsApp {
                 CoreEvent::RunnerCancelled { id } => {
                     self.state.set_runner_cancelled(&id);
                     self.status = "runner остановлен".to_owned();
+                }
+                CoreEvent::WorkflowNode {
+                    node,
+                    status,
+                    message,
+                    duration_ms,
+                } => {
+                    let state = match status {
+                        lms_workflow::NodeStatus::Idle => CardWorkflowState::Idle,
+                        lms_workflow::NodeStatus::Running => CardWorkflowState::Running,
+                        lms_workflow::NodeStatus::Success => CardWorkflowState::Success,
+                        lms_workflow::NodeStatus::Error => CardWorkflowState::Error,
+                    };
+                    self.state
+                        .set_workflow_state(&node, state, message.clone(), duration_ms);
+                    if state == CardWorkflowState::Error {
+                        if let Some(message) = message {
+                            self.error = Some(format!("workflow: {message}"));
+                            self.status = format!("Workflow: {message}");
+                        }
+                    } else if state == CardWorkflowState::Running {
+                        self.status = format!("Workflow: {node}");
+                    }
+                }
+                CoreEvent::WorkflowFinished { trigger, outcome } => {
+                    self.state.clear_workflow_running();
+                    self.status = match outcome {
+                        lms_workflow::RunOutcome::Success { nodes, duration_ms } => {
+                            format!("Workflow: успех · {nodes} нод · {duration_ms} мс")
+                        }
+                        lms_workflow::RunOutcome::Failed { message } => {
+                            self.error = Some(format!("workflow: {message}"));
+                            format!("Workflow: ошибка · {message}")
+                        }
+                        lms_workflow::RunOutcome::Cancelled => {
+                            format!("Workflow: отменён · {trigger}")
+                        }
+                    };
+                }
+                CoreEvent::WorkflowCard { rel_path, x, y } => {
+                    let exists = self.state.doc.nodes.iter().any(|node| {
+                        node.is_markdown() && node.file.as_deref() == Some(rel_path.as_str())
+                    });
+                    if !exists {
+                        self.state
+                            .add_markdown_card(rel_path.clone(), WorldPos::new(x, y));
+                        self.doc_dirty_since = Some(Instant::now());
+                    }
+                    self.status = format!("Workflow: карточка {rel_path}");
+                }
+                CoreEvent::WorkflowNotice { message } => {
+                    log::warn!("workflow: {message}");
+                    self.status = format!("Workflow: {message}");
                 }
                 CoreEvent::SearchResults {
                     ticket,
@@ -1163,6 +1220,39 @@ impl LmsApp {
         self.send_scratchpad();
     }
 
+    fn maybe_autorun_workflow(&mut self) {
+        if !self.workspace_loaded {
+            return;
+        }
+        let Some(trigger) = self.autorun_trigger.take() else {
+            return;
+        };
+        let Ok(id) = NodeId::new(&trigger) else {
+            self.status = format!("autorun: некорректный id {trigger}");
+            return;
+        };
+        if self.state.doc.node(&id).is_none() {
+            self.status = format!("autorun: нода {trigger} не найдена");
+            return;
+        }
+        self.start_workflow(id);
+    }
+
+    /// Start the subgraph reachable from `trigger` on the core runtime.
+    fn start_workflow(&mut self, trigger: NodeId) {
+        let Some(root) = self.vault_root.clone() else {
+            self.status = "Workflow: vault не открыт".to_owned();
+            return;
+        };
+        let request = lms_workflow::RunRequest {
+            vault_root: root,
+            doc: self.state.doc.clone(),
+            trigger: trigger.clone(),
+        };
+        self.core.run_workflow(trigger, request);
+        self.status = "Workflow: запуск".to_owned();
+    }
+
     fn dispatch_canvas_requests(&mut self) {
         let requests = self.state.take_requests();
         if requests.is_empty() {
@@ -1217,6 +1307,25 @@ impl LmsApp {
                 }
                 CanvasRequest::SendToTerminal { source, text } => {
                     self.send_to_terminal(&source, &text);
+                }
+                CanvasRequest::WorkflowRun { trigger } => {
+                    self.start_workflow(trigger);
+                }
+                CanvasRequest::WorkflowStop { trigger } => {
+                    self.core.stop_workflow(&trigger);
+                    self.status = format!("Workflow: отмена · {trigger}");
+                }
+                CanvasRequest::InsertDemoWorkflow { at } => {
+                    let demo = lms_workflow::demo::demo_workflow(at);
+                    for node in &demo.nodes {
+                        self.state.add_card(node.clone(), false);
+                    }
+                    for (from, to) in &demo.edges {
+                        if let Err(reason) = self.state.connect_ports(from, to) {
+                            self.status = format!("Демо-воркфлоу: {reason}");
+                        }
+                    }
+                    self.status = "Демо-воркфлоу добавлен".to_owned();
                 }
             }
         }
@@ -2093,6 +2202,9 @@ impl eframe::App for LmsApp {
         let update_start = Instant::now();
         self.poll_core();
         self.poll_watcher();
+        if let Some(notice) = self.state.take_notice() {
+            self.status = notice;
+        }
         self.handle_shortcuts(&ctx);
 
         egui::Panel::top("lms-top")
@@ -2170,6 +2282,7 @@ impl eframe::App for LmsApp {
             self.pending_fit = false;
             ctx.request_repaint();
         }
+        self.maybe_autorun_workflow();
 
         self.dispatch_canvas_requests();
         self.take_save_shortcut(&ctx);
@@ -2605,6 +2718,7 @@ mod tests {
             pending_terminal_input: Vec::new(),
             perf: PerfStats::default(),
             perf_pan: false,
+            autorun_trigger: None,
         }
     }
 
@@ -2707,6 +2821,68 @@ mod tests {
         app.send_to_agent(&source, "hello");
         assert_eq!(app.pending_terminal_input.len(), 1);
         assert!(app.status.contains("Send to Terminal"));
+    }
+
+    #[test]
+    fn workflow_run_updates_cards_and_places_the_result() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        Vault::open(dir.path()).expect("vault");
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.vault_root = Some(dir.path().to_path_buf());
+
+        let demo = lms_workflow::demo::demo_workflow(WorldPos::new(0.0, 0.0));
+        let trigger = demo.trigger().expect("trigger").id.clone();
+        let cli = demo.cli().expect("cli").id.clone();
+        let writer = demo.writer().expect("write").id.clone();
+        let mut doc = CanvasFile::new_empty();
+        for mut node in demo.nodes.clone() {
+            if node.is_runner() {
+                node.set_lms_command(if cfg!(windows) { "more" } else { "cat" });
+            }
+            doc.nodes.push(node);
+        }
+        let mut state = CanvasState::new();
+        state.set_doc(doc);
+        for (from, to) in &demo.edges {
+            state.connect_ports(from, to).expect("demo edge");
+        }
+        app.state = state;
+
+        app.start_workflow(trigger);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while Instant::now() < deadline {
+            app.poll_core();
+            if app.status.contains("успех")
+                || app.status.contains("ошибка")
+                || app.status.contains("отмен")
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(app.status.contains("успех"), "status: {}", app.status);
+        for id in [&cli, &writer] {
+            let runtime = app.state.runtime.get(id).expect("runtime");
+            assert_eq!(
+                runtime.workflow.state,
+                CardWorkflowState::Success,
+                "{id}: {:?}",
+                runtime.workflow.message
+            );
+        }
+        // The Vault Write node asked for the result card; the app placed it.
+        assert!(
+            app.state.doc.nodes.iter().any(|node| node.is_markdown()),
+            "no result card was placed"
+        );
+        // And the note itself is on disk.
+        let inbox = dir.path().join("inbox");
+        let notes: Vec<_> = std::fs::read_dir(inbox)
+            .expect("inbox")
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
     }
 
     #[test]

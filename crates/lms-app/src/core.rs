@@ -22,10 +22,12 @@ use lms_pty::{
 };
 use lms_types::{CanvasFile, NodeId, NodeValue};
 use lms_vault::{Vault, VaultIndex, WriteSuppressionRegistry};
-use lms_workflow::WorkflowBus;
+use lms_workflow::engine::{NodeReport, RunObserver, RunOutcome, RunRequest, run_workflow};
+use lms_workflow::{NodeStatus, WorkflowBus};
 use serde::Deserialize;
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinError;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 struct CachedIndex {
@@ -101,6 +103,15 @@ pub enum CoreRequest {
     },
     CancelHeadless {
         id: NodeId,
+    },
+    /// Execute the workflow subgraph reachable from the trigger.
+    RunWorkflow {
+        trigger: NodeId,
+        request: RunRequest,
+    },
+    /// Cancel the run started by this trigger.
+    StopWorkflow {
+        trigger: NodeId,
     },
     Shutdown,
 }
@@ -178,6 +189,28 @@ pub enum CoreEvent {
     RunnerCancelled {
         id: NodeId,
     },
+    /// Status transition of one workflow node.
+    WorkflowNode {
+        node: NodeId,
+        status: NodeStatus,
+        message: Option<String>,
+        duration_ms: Option<u64>,
+    },
+    /// The run started by `trigger` finished.
+    WorkflowFinished {
+        trigger: NodeId,
+        outcome: RunOutcome,
+    },
+    /// A Vault Write node produced a note that should appear on the canvas.
+    WorkflowCard {
+        rel_path: String,
+        x: f64,
+        y: f64,
+    },
+    /// Non-fatal run notice (unreachable node, validation hint).
+    WorkflowNotice {
+        message: String,
+    },
     Failed {
         context: String,
         message: String,
@@ -194,6 +227,134 @@ pub struct CoreBridge {
     terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
     runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>>,
     snapshots: Arc<SnapshotInbox>,
+    workflows: Arc<WorkflowRuns>,
+}
+
+/// Active workflow runs, keyed by their trigger.
+///
+/// The generation number makes "remove my own entry" safe when the same
+/// trigger is started again before the previous run finished.
+#[derive(Debug, Default)]
+struct WorkflowRuns {
+    generation: AtomicU64,
+    active: Mutex<HashMap<NodeId, (u64, CancellationToken)>>,
+}
+
+impl WorkflowRuns {
+    fn start(&self, trigger: &NodeId) -> (u64, CancellationToken) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let token = CancellationToken::new();
+        if let Ok(mut active) = self.active.lock() {
+            if let Some((_, previous)) = active.insert(trigger.clone(), (generation, token.clone()))
+            {
+                previous.cancel();
+            }
+        }
+        (generation, token)
+    }
+
+    fn stop(&self, trigger: &NodeId) -> bool {
+        let handle = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|mut active| active.remove(trigger));
+        match handle {
+            Some((_, token)) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn cancel_all(&self) {
+        if let Ok(mut active) = self.active.lock() {
+            for (_, (_, token)) in active.drain() {
+                token.cancel();
+            }
+        }
+    }
+
+    fn finish(&self, trigger: &NodeId, generation: u64) {
+        if let Ok(mut active) = self.active.lock() {
+            if active
+                .get(trigger)
+                .is_some_and(|(stored, _)| *stored == generation)
+            {
+                active.remove(trigger);
+            }
+        }
+    }
+}
+
+/// Forwards engine events into the UI channel.
+struct CoreRunObserver {
+    events: Sender<CoreEvent>,
+    repaint: Context,
+}
+
+impl RunObserver for CoreRunObserver {
+    fn node_report(&self, report: &NodeReport) {
+        send_event(
+            &self.events,
+            &self.repaint,
+            CoreEvent::WorkflowNode {
+                node: report.node.clone(),
+                status: report.status,
+                message: report.message.clone(),
+                duration_ms: report.duration_ms,
+            },
+        );
+    }
+
+    fn node_line(&self, node: &NodeId, line: &str, stderr: bool) {
+        let event = if stderr {
+            CoreEvent::RunnerStderr {
+                id: node.clone(),
+                line: line.to_owned(),
+            }
+        } else {
+            CoreEvent::RunnerStdout {
+                id: node.clone(),
+                line: line.to_owned(),
+            }
+        };
+        send_event(&self.events, &self.repaint, event);
+    }
+
+    fn node_started(&self, node: &NodeId, pid: Option<u32>) {
+        send_event(
+            &self.events,
+            &self.repaint,
+            CoreEvent::RunnerStarted {
+                id: node.clone(),
+                pid,
+            },
+        );
+    }
+
+    fn card_written(&self, rel_path: &str, x: f64, y: f64) {
+        send_event(
+            &self.events,
+            &self.repaint,
+            CoreEvent::WorkflowCard {
+                rel_path: rel_path.to_owned(),
+                x,
+                y,
+            },
+        );
+    }
+
+    fn run_warning(&self, message: &str) {
+        send_event(
+            &self.events,
+            &self.repaint,
+            CoreEvent::WorkflowNotice {
+                message: message.to_owned(),
+            },
+        );
+    }
 }
 
 /// Latest terminal frame per card, shared by the PTY reader threads and the UI.
@@ -268,6 +429,7 @@ impl CoreBridge {
             Arc::new(Mutex::new(HashMap::new()));
         let bus = WorkflowBus::new(64);
         let snapshots: Arc<SnapshotInbox> = Arc::new(SnapshotInbox::new());
+        let workflows: Arc<WorkflowRuns> = Arc::new(WorkflowRuns::default());
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -291,6 +453,7 @@ impl CoreBridge {
                     terminals,
                     runners,
                     snapshots,
+                    workflows,
                 };
             }
         };
@@ -304,6 +467,7 @@ impl CoreBridge {
         let thread_runners = Arc::clone(&runners);
         let thread_bus = bus.clone();
         let thread_snapshots = Arc::clone(&snapshots);
+        let thread_workflows = Arc::clone(&workflows);
         let dispatcher = std::thread::Builder::new()
             .name("lms-core-dispatch".to_owned())
             .spawn(move || {
@@ -322,6 +486,7 @@ impl CoreBridge {
                         Arc::clone(&thread_runners),
                         thread_bus.clone(),
                         Arc::clone(&thread_snapshots),
+                        Arc::clone(&thread_workflows),
                     );
                 }
             });
@@ -343,6 +508,7 @@ impl CoreBridge {
             terminals,
             runners,
             snapshots,
+            workflows,
         }
     }
 
@@ -375,6 +541,18 @@ impl CoreBridge {
         self.snapshots.take()
     }
 
+    /// Queue a workflow run from a trigger card.
+    pub fn run_workflow(&self, trigger: NodeId, request: RunRequest) {
+        self.send(CoreRequest::RunWorkflow { trigger, request });
+    }
+
+    /// Cancel the run started by this trigger.
+    pub fn stop_workflow(&self, trigger: &NodeId) {
+        self.send(CoreRequest::StopWorkflow {
+            trigger: trigger.clone(),
+        });
+    }
+
     /// Take the pending frame of one terminal (used right before reporting
     /// exit, so the final frame can never be lost).
     pub fn take_terminal_snapshot(&self, id: &NodeId) -> Option<TerminalSnapshot> {
@@ -399,6 +577,7 @@ impl Drop for CoreBridge {
         if let Ok(mut terminals) = self.terminals.lock() {
             terminals.clear();
         }
+        self.workflows.cancel_all();
         // Dropping the runtime aborts pending tasks and waits for blocking work.
         self.runtime = None;
     }
@@ -415,6 +594,7 @@ fn spawn_request(
     runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>>,
     bus: WorkflowBus,
     snapshots: Arc<SnapshotInbox>,
+    workflows: Arc<WorkflowRuns>,
 ) {
     handle.spawn(async move {
         match request {
@@ -475,6 +655,13 @@ fn spawn_request(
                     let _ = tokio::task::spawn_blocking(move || control.cancel()).await;
                 }
             }
+            CoreRequest::RunWorkflow { trigger, request } => {
+                start_workflow(trigger, request, workflows, events, repaint);
+            }
+            CoreRequest::StopWorkflow { trigger } => {
+                workflows.stop(&trigger);
+                repaint.request_repaint();
+            }
             other => {
                 let context = request_label(&other);
                 let result =
@@ -490,6 +677,37 @@ fn spawn_request(
                 send_event(&events, &repaint, event);
             }
         }
+    });
+}
+
+/// Start one workflow run and report its outcome back to the UI.
+fn start_workflow(
+    trigger: NodeId,
+    request: RunRequest,
+    workflows: Arc<WorkflowRuns>,
+    events: Sender<CoreEvent>,
+    repaint: Context,
+) {
+    let (generation, token) = workflows.start(&trigger);
+    let observer: Arc<dyn RunObserver> = Arc::new(CoreRunObserver {
+        events: events.clone(),
+        repaint: repaint.clone(),
+    });
+    let finish_events = events.clone();
+    let finish_repaint = repaint.clone();
+    let finish_runs = Arc::clone(&workflows);
+    let finish_trigger = trigger.clone();
+    tokio::spawn(async move {
+        let outcome = run_workflow(request, observer, token).await;
+        finish_runs.finish(&finish_trigger, generation);
+        send_event(
+            &finish_events,
+            &finish_repaint,
+            CoreEvent::WorkflowFinished {
+                trigger: finish_trigger,
+                outcome,
+            },
+        );
     });
 }
 
@@ -751,6 +969,8 @@ fn request_label(request: &CoreRequest) -> String {
         CoreRequest::TerminalClose { .. } => "terminal close".to_owned(),
         CoreRequest::RunHeadless { .. } => "run headless".to_owned(),
         CoreRequest::CancelHeadless { .. } => "cancel headless".to_owned(),
+        CoreRequest::RunWorkflow { .. } => "run workflow".to_owned(),
+        CoreRequest::StopWorkflow { .. } => "stop workflow".to_owned(),
         CoreRequest::Shutdown => "shutdown".to_owned(),
     }
 }
@@ -846,8 +1066,10 @@ fn execute(
         | CoreRequest::TerminalScroll { .. }
         | CoreRequest::TerminalClose { .. }
         | CoreRequest::RunHeadless { .. }
-        | CoreRequest::CancelHeadless { .. } => CoreEvent::Failed {
-            context: "terminal".to_owned(),
+        | CoreRequest::CancelHeadless { .. }
+        | CoreRequest::RunWorkflow { .. }
+        | CoreRequest::StopWorkflow { .. } => CoreEvent::Failed {
+            context: "async".to_owned(),
             message: "this request is handled by the async dispatcher".to_owned(),
         },
     }
@@ -1270,7 +1492,7 @@ command = "local-agent"
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut spawned = false;
         let mut spawned_at: Option<Instant> = None;
-        let mut input_sent = false;
+        let mut last_input: Option<Instant> = None;
         let mut saw_output = false;
         let mut terminal_error: Option<String> = None;
         while Instant::now() < deadline && !saw_output && terminal_error.is_none() {
@@ -1291,15 +1513,18 @@ command = "local-agent"
                     _ => {}
                 }
             }
-            if spawned && !input_sent {
-                if let Some(spawned_at) = spawned_at {
-                    if spawned_at.elapsed() >= Duration::from_millis(300) {
-                        bridge.send(CoreRequest::TerminalInput {
-                            id: terminal_id.clone(),
-                            bytes: b"echo lms-terminal\r\n".to_vec(),
-                        });
-                        input_sent = true;
-                    }
+            // Retry the input: the PTY may not be ready the instant it spawns,
+            // especially when the whole test suite runs in parallel.
+            if spawned && !saw_output {
+                let ready = spawned_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300));
+                let due = last_input.is_none_or(|at| at.elapsed() >= Duration::from_millis(600));
+                if ready && due {
+                    bridge.send(CoreRequest::TerminalInput {
+                        id: terminal_id.clone(),
+                        bytes: b"echo lms-terminal\r\n".to_vec(),
+                    });
+                    last_input = Some(Instant::now());
+                    terminal_error = None;
                 }
             }
             std::thread::sleep(Duration::from_millis(40));
