@@ -17,8 +17,8 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use egui::Context;
 use lms_pty::{
     AgentPreset, RunnerControl, RunnerError, RunnerEvent, RunnerEventSink, RunnerSpec,
-    TerminalEvent, TerminalEventSink, TerminalSession, TerminalSnapshot, TerminalSpec,
-    run_headless,
+    TerminalEvent, TerminalEventSink, TerminalPalette, TerminalSession, TerminalSnapshot,
+    TerminalSpec, run_headless,
 };
 use lms_types::{CanvasFile, NodeId, NodeValue};
 use lms_vault::{Vault, VaultIndex, WriteSuppressionRegistry};
@@ -96,6 +96,11 @@ pub enum CoreRequest {
     },
     TerminalClose {
         id: NodeId,
+    },
+    /// Apply an ANSI palette to every live terminal and remember it for the
+    /// terminals spawned later (theme switch).
+    SetTerminalTheme {
+        palette: TerminalPalette,
     },
     RunHeadless {
         id: NodeId,
@@ -425,6 +430,8 @@ impl CoreBridge {
         let index_cache: Arc<Mutex<Option<CachedIndex>>> = Arc::new(Mutex::new(None));
         let terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let terminal_palette: Arc<Mutex<TerminalPalette>> =
+            Arc::new(Mutex::new(TerminalPalette::default()));
         let runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let bus = WorkflowBus::new(64);
@@ -464,6 +471,7 @@ impl CoreBridge {
         let thread_registry = Arc::clone(&registry);
         let thread_cache = Arc::clone(&index_cache);
         let thread_terminals = Arc::clone(&terminals);
+        let thread_terminal_palette = Arc::clone(&terminal_palette);
         let thread_runners = Arc::clone(&runners);
         let thread_bus = bus.clone();
         let thread_snapshots = Arc::clone(&snapshots);
@@ -483,6 +491,7 @@ impl CoreBridge {
                         Arc::clone(&thread_registry),
                         Arc::clone(&thread_cache),
                         Arc::clone(&thread_terminals),
+                        Arc::clone(&thread_terminal_palette),
                         Arc::clone(&thread_runners),
                         thread_bus.clone(),
                         Arc::clone(&thread_snapshots),
@@ -591,6 +600,7 @@ fn spawn_request(
     registry: Arc<WriteSuppressionRegistry>,
     index_cache: Arc<Mutex<Option<CachedIndex>>>,
     terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
+    terminal_palette: Arc<Mutex<TerminalPalette>>,
     runners: Arc<Mutex<HashMap<NodeId, RunnerControl>>>,
     bus: WorkflowBus,
     snapshots: Arc<SnapshotInbox>,
@@ -599,7 +609,38 @@ fn spawn_request(
     handle.spawn(async move {
         match request {
             CoreRequest::SpawnTerminal { id, spec } => {
-                spawn_terminal_session(id, spec, terminals, events, repaint, snapshots).await;
+                spawn_terminal_session(
+                    id,
+                    spec,
+                    terminals,
+                    terminal_palette,
+                    events,
+                    repaint,
+                    snapshots,
+                )
+                .await;
+            }
+            CoreRequest::SetTerminalTheme { palette } => {
+                if let Ok(mut current) = terminal_palette.lock() {
+                    *current = palette;
+                }
+                let mut refreshed = false;
+                if let Ok(map) = terminals.lock() {
+                    for (id, session) in map.iter() {
+                        session.set_palette(palette);
+                        // Re-resolve the visible cells with the new palette:
+                        // cached rows would otherwise keep the old colours.
+                        if let Some(snapshot) = session.snapshot() {
+                            if snapshots.push(id.clone(), snapshot) {
+                                refreshed = true;
+                            }
+                        }
+                    }
+                }
+                if refreshed {
+                    let _ = wake_snapshot(&events, &repaint);
+                }
+                repaint.request_repaint();
             }
             CoreRequest::TerminalInput { id, bytes } => {
                 let session = terminal_session(&terminals, &id);
@@ -785,6 +826,7 @@ async fn spawn_terminal_session(
     id: NodeId,
     spec: TerminalSpec,
     terminals: Arc<Mutex<HashMap<NodeId, Arc<TerminalSession>>>>,
+    terminal_palette: Arc<Mutex<TerminalPalette>>,
     events: Sender<CoreEvent>,
     repaint: Context,
     snapshots: Arc<SnapshotInbox>,
@@ -827,6 +869,9 @@ async fn spawn_terminal_session(
     match result {
         Ok(Ok(session)) => {
             let pid = session.pid();
+            if let Ok(current) = terminal_palette.lock() {
+                session.set_palette(*current);
+            }
             if let Ok(mut map) = terminals.lock() {
                 map.insert(id.clone(), Arc::new(session));
             }
@@ -967,6 +1012,7 @@ fn request_label(request: &CoreRequest) -> String {
         CoreRequest::TerminalResize { .. } => "terminal resize".to_owned(),
         CoreRequest::TerminalScroll { .. } => "terminal scroll".to_owned(),
         CoreRequest::TerminalClose { .. } => "terminal close".to_owned(),
+        CoreRequest::SetTerminalTheme { .. } => "set terminal theme".to_owned(),
         CoreRequest::RunHeadless { .. } => "run headless".to_owned(),
         CoreRequest::CancelHeadless { .. } => "cancel headless".to_owned(),
         CoreRequest::RunWorkflow { .. } => "run workflow".to_owned(),
@@ -1065,6 +1111,7 @@ fn execute(
         | CoreRequest::TerminalResize { .. }
         | CoreRequest::TerminalScroll { .. }
         | CoreRequest::TerminalClose { .. }
+        | CoreRequest::SetTerminalTheme { .. }
         | CoreRequest::RunHeadless { .. }
         | CoreRequest::CancelHeadless { .. }
         | CoreRequest::RunWorkflow { .. }
@@ -1422,6 +1469,76 @@ mod tests {
         assert!(
             last_frame.contains("lms-final-frame"),
             "final frame lost: {last_frame:?}"
+        );
+    }
+
+    #[test]
+    fn theme_switch_keeps_terminal_content() {
+        let ctx = egui::Context::default();
+        let bridge = CoreBridge::new(ctx);
+        let id = NodeId::new("term-theme").expect("id");
+        bridge.send(CoreRequest::SpawnTerminal {
+            id: id.clone(),
+            spec: TerminalSpec::shell(120, 20),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut prompt = false;
+        while Instant::now() < deadline && !prompt {
+            for (frame_id, snapshot) in bridge.take_terminal_snapshots() {
+                if frame_id == id && snapshot.cursor.is_some() {
+                    prompt = true;
+                }
+            }
+            let _ = bridge.drain();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(prompt, "shell never produced a prompt");
+
+        bridge.send(CoreRequest::TerminalInput {
+            id: id.clone(),
+            bytes: b"echo keeper\r\n".to_vec(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = false;
+        while Instant::now() < deadline && !seen {
+            for (frame_id, snapshot) in bridge.take_terminal_snapshots() {
+                if frame_id == id && snapshot.plain_text().contains("keeper") {
+                    seen = true;
+                }
+            }
+            let _ = bridge.drain();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(seen, "terminal never printed the marker");
+
+        let foreground = lms_pty::RgbColor::new(20, 20, 20);
+        bridge.send(CoreRequest::SetTerminalTheme {
+            palette: lms_pty::TerminalPalette::light(
+                foreground,
+                lms_pty::RgbColor::new(245, 233, 226),
+                lms_pty::RgbColor::new(180, 40, 60),
+            ),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut refreshed = None;
+        while Instant::now() < deadline && refreshed.is_none() {
+            for (frame_id, snapshot) in bridge.take_terminal_snapshots() {
+                if frame_id == id && snapshot.plain_text().contains("keeper") {
+                    refreshed = Some(snapshot);
+                }
+            }
+            let _ = bridge.drain();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let snapshot = refreshed.expect("theme switch must push a refreshed frame");
+        assert!(
+            snapshot
+                .cells
+                .iter()
+                .any(|cell| cell.ch != ' ' && cell.fg == foreground),
+            "cells were not re-resolved with the new palette"
         );
     }
 

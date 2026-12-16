@@ -246,53 +246,37 @@ pub fn show_card(
     let zoom = camera.zoom();
     let is_group = node.node_type == NodeType::Group;
     let accent = palette.accent_for(node);
-    let radius = CornerRadius::same((6.0 * zoom).clamp(2.0, 14.0) as u8);
+    let radius = CornerRadius::same((10.0 * zoom).clamp(3.0, 18.0) as u8);
     let painter = ui.painter_at(canvas_rect);
     let hovered = ui.rect_contains_pointer(screen);
 
     let header_height = (HEADER_WORLD * zoom).clamp(18.0, 84.0);
     let header = Rect::from_min_size(screen.min, vec2(screen.width(), header_height));
-    let stripe_width = (3.0 * zoom).clamp(2.0, 6.0);
+    let marker_radius = (4.0 * zoom).clamp(2.0, 9.0);
+    let marker_center = pos2(screen.left() + (17.0 * zoom).max(9.0), header.center().y);
 
-    // Card body background + top header.
+    // Card body: a flat surface, a hairline under the header and a border.
+    // There is no drop shadow; depth comes from the canvas/card contrast.
     if is_group {
         painter.rect_filled(screen, radius, palette.group_fill);
     } else {
-        painter.rect_filled(
-            screen.translate(vec2(0.0, 2.0 * zoom)),
-            radius,
-            palette.card_shadow,
-        );
         painter.rect_filled(screen, radius, palette.card_bg);
-        painter.rect_filled(
-            header,
-            CornerRadius {
-                nw: radius.nw,
-                ne: radius.ne,
-                sw: 0,
-                se: 0,
-            },
-            palette.card_header,
+        painter.line_segment(
+            [
+                pos2(screen.left() + 1.0, header.bottom()),
+                pos2(screen.right() - 1.0, header.bottom()),
+            ],
+            Stroke::new(1.0, palette.card_border),
         );
     }
 
-    // Accent stripe.
-    painter.rect_filled(
-        Rect::from_min_size(
-            pos2(screen.left() + 1.0, screen.top() + radius.nw as f32 * 0.5),
-            vec2(
-                stripe_width,
-                (header_height - radius.nw as f32 * 0.5).max(2.0),
-            ),
-        ),
-        0,
-        accent,
-    );
+    // Type marker: one dot per card, three colour categories.
+    painter.circle_filled(marker_center, marker_radius, accent);
 
     if highlighted {
         painter.rect_stroke(
             screen.expand(3.0),
-            radius,
+            CornerRadius::same(radius.nw + 3),
             Stroke::new(3.0, palette.highlight),
             StrokeKind::Outside,
         );
@@ -324,10 +308,10 @@ pub fn show_card(
     );
 
     // Title (clipped to the header).
-    let title_font = FontId::proportional(quantize_font(14.0 * zoom).clamp(7.0, 42.0));
+    let title_font = FontId::proportional(quantize_font(13.0 * zoom).clamp(7.0, 42.0));
     let title = node.title();
     let title_pos = pos2(
-        header.left() + stripe_width + (10.0 * zoom).max(6.0),
+        marker_center.x + marker_radius + (8.0 * zoom).max(5.0),
         header.center().y,
     );
     let title_galley =
@@ -609,7 +593,7 @@ pub fn show_card(
                 NodeType::File => {
                     if node.is_markdown() {
                         if let Some(error) = runtime.error.clone() {
-                            child.colored_label(palette.accent_scratch, error);
+                            child.colored_label(palette.danger, error);
                         } else if !runtime.loaded {
                             child
                                 .label("Загрузка заметки…")
@@ -807,8 +791,8 @@ fn workflow_chip(
     let color = match state {
         CardWorkflowState::Idle => palette.text_faint,
         CardWorkflowState::Running => palette.accent,
-        CardWorkflowState::Success => palette.accent_terminal,
-        CardWorkflowState::Error => palette.accent_scratch,
+        CardWorkflowState::Success => palette.success,
+        CardWorkflowState::Error => palette.danger,
     };
     let mut label = state.label().to_owned();
     match state {
@@ -856,8 +840,17 @@ fn show_trigger(ui: &mut Ui, runtime: &CardRuntime, palette: &Palette, outcome: 
         ui.label(
             RichText::new(message.chars().take(160).collect::<String>())
                 .small()
-                .color(palette.accent_scratch),
+                .color(workflow_message_color(runtime, palette)),
         );
+    }
+}
+
+/// Colour of a workflow message: errors stand out, everything else is body text.
+fn workflow_message_color(runtime: &CardRuntime, palette: &Palette) -> Color32 {
+    if runtime.workflow.state == CardWorkflowState::Error {
+        palette.danger
+    } else {
+        palette.text_weak
     }
 }
 
@@ -896,7 +889,7 @@ fn show_vault_write(
         ui.label(
             RichText::new(message.chars().take(160).collect::<String>())
                 .small()
-                .color(palette.accent_scratch),
+                .color(workflow_message_color(runtime, palette)),
         );
     }
     changed
@@ -991,7 +984,7 @@ fn show_terminal(
             message,
             FontId::proportional(quantize_font(12.0 * zoom).clamp(8.0, 26.0)),
             if runtime.terminal.error.is_some() {
-                palette.accent_scratch
+                palette.danger
             } else {
                 palette.text_weak
             },
@@ -1074,7 +1067,7 @@ fn show_terminal(
                 let cursor_color = if focused {
                     palette.accent_terminal
                 } else {
-                    Color32::from_rgba_unmultiplied(91, 214, 162, 120)
+                    palette.accent_terminal.gamma_multiply(0.5)
                 };
                 painter.rect_filled(cursor_rect, 0, cursor_color);
             }
@@ -1095,7 +1088,7 @@ fn show_terminal(
             Align2::LEFT_BOTTOM,
             error,
             FontId::proportional(quantize_font(10.0 * zoom).clamp(7.0, 16.0)),
-            palette.accent_scratch,
+            palette.danger,
         );
     } else if let Some(code) = runtime.terminal.exited {
         let label = match code {
@@ -1252,13 +1245,13 @@ fn show_runner(
         });
     }
     if let Some(error) = &runtime.runner.error {
-        ui.colored_label(palette.accent_scratch, error);
+        ui.colored_label(palette.danger, error);
     }
     if let Some(exit) = runtime.runner.exit {
         let color = if exit == 0 {
-            palette.accent_terminal
+            palette.success
         } else {
-            Color32::from_rgb(255, 107, 107)
+            palette.danger
         };
         ui.label(
             RichText::new(format!("exit {exit}"))

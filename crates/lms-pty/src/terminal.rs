@@ -69,22 +69,40 @@ pub struct TerminalPalette {
     pub ansi: [RgbColor; 16],
 }
 
+/// Blend two colours (`t` = 0 gives `a`, `t` = 1 gives `b`).
+fn blend(a: RgbColor, b: RgbColor, t: f32) -> RgbColor {
+    let channel = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    RgbColor::new(channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b))
+}
+
 impl Default for TerminalPalette {
     fn default() -> Self {
+        Self::dark(
+            RgbColor::new(215, 222, 233),
+            RgbColor::new(11, 13, 18),
+            RgbColor::new(124, 140, 255),
+        )
+    }
+}
+
+impl TerminalPalette {
+    /// ANSI steps for a dark surface. Black and bright black are derived from
+    /// the surface so they stay visible on any dark theme.
+    pub fn dark(foreground: RgbColor, background: RgbColor, cursor: RgbColor) -> Self {
         Self {
-            foreground: RgbColor::new(215, 222, 233),
-            background: RgbColor::new(11, 13, 18),
-            cursor: RgbColor::new(124, 140, 255),
+            foreground,
+            background,
+            cursor,
             ansi: [
-                RgbColor::new(27, 31, 39),
+                blend(background, foreground, 0.14),
                 RgbColor::new(224, 108, 117),
                 RgbColor::new(152, 195, 121),
                 RgbColor::new(229, 192, 123),
                 RgbColor::new(97, 175, 239),
                 RgbColor::new(198, 120, 221),
                 RgbColor::new(86, 182, 194),
-                RgbColor::new(214, 222, 235),
-                RgbColor::new(75, 82, 99),
+                blend(background, foreground, 0.92),
+                blend(background, foreground, 0.42),
                 RgbColor::new(255, 121, 121),
                 RgbColor::new(184, 224, 154),
                 RgbColor::new(255, 214, 153),
@@ -95,9 +113,35 @@ impl Default for TerminalPalette {
             ],
         }
     }
-}
 
-impl TerminalPalette {
+    /// ANSI steps for a light surface: the same hues in darker steps, all
+    /// readable on a light background.
+    pub fn light(foreground: RgbColor, background: RgbColor, cursor: RgbColor) -> Self {
+        Self {
+            foreground,
+            background,
+            cursor,
+            ansi: [
+                blend(background, foreground, 0.85),
+                RgbColor::new(196, 62, 78),
+                RgbColor::new(63, 122, 58),
+                RgbColor::new(138, 104, 0),
+                RgbColor::new(47, 95, 179),
+                RgbColor::new(138, 63, 160),
+                RgbColor::new(31, 122, 133),
+                blend(background, foreground, 0.55),
+                blend(background, foreground, 0.38),
+                RgbColor::new(212, 77, 92),
+                RgbColor::new(79, 148, 71),
+                RgbColor::new(150, 112, 0),
+                RgbColor::new(59, 111, 201),
+                RgbColor::new(160, 80, 184),
+                RgbColor::new(42, 140, 152),
+                foreground,
+            ],
+        }
+    }
+
     fn named(&self, color: NamedColor) -> RgbColor {
         match color {
             NamedColor::Black => self.ansi[0],
@@ -534,6 +578,12 @@ impl TerminalModel {
     pub fn palette(&self) -> TerminalPalette {
         self.palette
     }
+
+    /// Swap the ANSI palette. The next snapshot resolves colours with it and
+    /// the row hashes change, so the renderer repaints every row.
+    pub fn set_palette(&mut self, palette: TerminalPalette) {
+        self.palette = palette;
+    }
 }
 
 /// Live ConPTY/Unix PTY session.
@@ -590,6 +640,13 @@ impl TerminalSession {
             program: spec.program,
             pid,
         })
+    }
+
+    /// Apply a new ANSI palette to a live session (theme switch).
+    pub fn set_palette(&self, palette: TerminalPalette) {
+        if let Ok(mut model) = self.model.lock() {
+            model.set_palette(palette);
+        }
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<(), PtyError> {
@@ -774,6 +831,24 @@ mod tests {
         assert_eq!(red.ch, 'r');
         assert!(red.fg.r > 150 && red.fg.g < 140, "{:?}", red.fg);
         assert_eq!(snapshot.cursor, Some((1, 3)));
+    }
+
+    #[test]
+    fn palette_swap_keeps_the_cells() {
+        let mut model = TerminalModel::new(20, 3, 100);
+        model.feed(b"hello\r\nworld");
+        let before = model.snapshot().plain_text();
+        model.set_palette(TerminalPalette::light(
+            RgbColor::new(20, 20, 20),
+            RgbColor::new(245, 233, 226),
+            RgbColor::new(180, 40, 60),
+        ));
+        let snapshot = model.snapshot();
+        assert_eq!(
+            snapshot.plain_text(),
+            before,
+            "cells must survive a palette swap"
+        );
     }
 
     #[test]

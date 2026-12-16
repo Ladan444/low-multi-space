@@ -162,7 +162,7 @@ impl CanvasState {
         Self {
             doc: CanvasFile::new_empty(),
             camera: Camera::default(),
-            palette: Palette::industrial_dark(),
+            palette: Palette::default(),
             selection: BTreeSet::new(),
             runtime: HashMap::new(),
             cache: CommonMarkCache::default(),
@@ -1062,7 +1062,8 @@ impl CanvasState {
             if !screen.intersects(rect) {
                 continue;
             }
-            let accent = self.palette.accent_for(node);
+            // Ports are an interaction affordance, not a type marker: one colour.
+            let accent = self.palette.accent;
             let drag_source = self
                 .edge_drag
                 .as_ref()
@@ -1073,7 +1074,9 @@ impl CanvasState {
                 // and not only the port circle.
                 painter.rect_stroke(
                     screen.expand(3.0),
-                    egui::CornerRadius::same(6),
+                    egui::CornerRadius::same(
+                        (10.0 * self.camera.zoom()).clamp(3.0, 18.0) as u8 + 3,
+                    ),
                     Stroke::new(2.5, self.palette.highlight),
                     StrokeKind::Outside,
                 );
@@ -2368,6 +2371,66 @@ mod tests {
         let reason = state.connect_ports(&b, &a).expect_err("cycle");
         assert!(reason.contains("цикл"), "{reason}");
         assert_eq!(state.doc.edges.len(), 1);
+    }
+
+    #[test]
+    fn theme_switch_keeps_terminal_text_visible() {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let id = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        let mut snapshot = TerminalSnapshot::empty(40, 12);
+        for (col, ch) in "theme-keeps-text".chars().enumerate() {
+            if let Some(cell) = snapshot.cells.get_mut(col) {
+                cell.ch = ch;
+            }
+        }
+        state.set_terminal_snapshot(&id, snapshot);
+
+        let mut frame = |state: &mut CanvasState| -> Vec<String> {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = state.ui(ui);
+                },
+            );
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+
+        let before = frame(&mut state);
+        assert!(
+            before.iter().any(|text| text.contains("theme-keeps-text")),
+            "{before:?}"
+        );
+
+        state.palette = Palette::linen();
+        ctx.set_theme(egui::ThemePreference::Light);
+        ctx.all_styles_mut(|style| style.visuals = egui::Visuals::light());
+        let after = frame(&mut state);
+        assert!(
+            after.iter().any(|text| text.contains("theme-keeps-text")),
+            "terminal text disappeared after the theme switch: {after:?}"
+        );
     }
 
     #[test]

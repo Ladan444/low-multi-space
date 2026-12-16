@@ -75,7 +75,7 @@ pub fn paint(painter: &Painter, rect: Rect, camera: &Camera, palette: &Palette) 
             let sy = camera.world_to_screen(WorldPos::new(0.0, y), rect).y;
             painter.line_segment(
                 [egui::pos2(rect.left(), sy), egui::pos2(rect.right(), sy)],
-                Stroke::new(1.0, palette.grid_line),
+                Stroke::new(1.0, palette.grid_major),
             );
             y += major;
             guard += 1;

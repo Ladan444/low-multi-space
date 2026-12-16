@@ -12,8 +12,8 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, Ui, Vec2, WidgetText,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use lms_canvas::{CanvasRequest, CanvasState, CardWorkflowState, Palette, minimap};
-use lms_pty::TerminalSpec;
+use lms_canvas::{CanvasRequest, CanvasState, CardWorkflowState, Palette, ThemeId, minimap};
+use lms_pty::{RgbColor, TerminalPalette, TerminalSpec};
 use lms_types::{CanvasFile, CanvasNode, NodeId, WorldPos, WorldRect};
 use lms_vault::{IndexEntry, SearchHit, Vault, VaultWatcher, WatcherSignal};
 
@@ -26,6 +26,7 @@ pub struct LmsApp {
     state: CanvasState,
     core: CoreBridge,
     fonts: FontReport,
+    theme: ThemeId,
     vault_root: Option<PathBuf>,
     requested_root: PathBuf,
     default_agent: Option<String>,
@@ -353,10 +354,14 @@ impl LmsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
         let font_report = crate::fonts::install(&ctx);
-        let palette = Palette::industrial_dark();
+        let theme = initial_theme();
+        let palette = theme.palette();
         crate::theme::install(&ctx, &palette);
 
         let core = CoreBridge::new(ctx.clone());
+        core.send(CoreRequest::SetTerminalTheme {
+            palette: terminal_palette_for(&palette),
+        });
         let error = core.startup_error().map(str::to_owned);
         let requested_root = resolve_vault_root();
         log::info!("vault root: {}", requested_root.display());
@@ -373,6 +378,7 @@ impl LmsApp {
             state,
             core,
             fonts: font_report,
+            theme,
             vault_root: None,
             requested_root,
             default_agent: None,
@@ -1429,13 +1435,44 @@ impl LmsApp {
         }
     }
 
+    fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        let palette = theme.palette();
+        crate::theme::install(ctx, &palette);
+        self.state.palette = palette;
+        self.core.send(CoreRequest::SetTerminalTheme {
+            palette: terminal_palette_for(&palette),
+        });
+        save_theme(theme);
+        ctx.request_repaint();
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let palette = self.state.palette;
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("◈")
-                    .size(18.0)
-                    .color(self.state.palette.accent),
+            // Logo mark: two nodes joined by an elbow link.
+            let (mark, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(mark, CornerRadius::same(5), palette.canvas_bg);
+            painter.rect_stroke(
+                mark,
+                CornerRadius::same(5),
+                Stroke::new(1.0, palette.card_border),
+                StrokeKind::Inside,
             );
+            let from = mark.left_bottom() + Vec2::new(6.0, -5.0);
+            let to = mark.right_top() + Vec2::new(-6.0, 5.0);
+            let elbow = egui::pos2(from.x + 4.0, to.y);
+            let link = Stroke::new(1.4, palette.accent);
+            painter.line_segment([from, egui::pos2(elbow.x, from.y)], link);
+            painter.line_segment([egui::pos2(elbow.x, from.y), elbow], link);
+            painter.line_segment([elbow, to], link);
+            painter.circle_filled(from, 2.2, palette.accent_scratch);
+            painter.circle_filled(to, 2.2, palette.accent);
+
             let title = ui
                 .label(RichText::new("LOW-MULTI-SPACE").strong())
                 .on_hover_text(format!(
@@ -1449,31 +1486,42 @@ impl LmsApp {
             ui.label(
                 RichText::new("spatial core")
                     .small()
-                    .color(self.state.palette.text_faint),
+                    .color(palette.text_faint),
             );
-            ui.separator();
+            ui.label(RichText::new("/").small().color(palette.text_faint));
             let vault = self
                 .vault_root
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| self.requested_root.display().to_string());
-            ui.label(
-                RichText::new(vault)
-                    .small()
-                    .color(self.state.palette.text_weak),
-            );
+            ui.label(RichText::new(vault).small().color(palette.text_faint));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button("Блокнот")
-                    .on_hover_text("Alt+S — быстрый блокнот")
+                if bar_button(ui, "+ Карточка", &palette, true)
+                    .on_hover_text("Новая текстовая карточка по центру")
                     .clicked()
                 {
-                    self.scratchpad_open = !self.scratchpad_open;
-                    self.state.ensure_scratchpad();
+                    self.state.add_text_card_centered();
                 }
-                if ui
-                    .button("Vault")
+                if bar_button(ui, "+ Runner", &palette, false)
+                    .on_hover_text("Headless-команда с выводом")
+                    .clicked()
+                {
+                    self.state.add_runner_centered();
+                }
+                if bar_button(ui, "+ Терминал", &palette, false)
+                    .on_hover_text("Интерактивная PTY-карточка (ConPTY)")
+                    .clicked()
+                {
+                    self.state.add_terminal_centered();
+                }
+                if bar_button(ui, "Вписать", &palette, false)
+                    .on_hover_text("Показать все карточки")
+                    .clicked()
+                {
+                    self.state.fit_camera();
+                }
+                if bar_button(ui, "Vault", &palette, false)
                     .on_hover_text("Alt+V — дерево заметок")
                     .clicked()
                 {
@@ -1482,39 +1530,41 @@ impl LmsApp {
                         self.request_index_refresh();
                     }
                 }
-                if ui
-                    .button("Вписать")
-                    .on_hover_text("Показать все карточки")
+                if bar_button(ui, "Блокнот", &palette, false)
+                    .on_hover_text("Alt+S — быстрый блокнот")
                     .clicked()
                 {
-                    self.state.fit_camera();
+                    self.scratchpad_open = !self.scratchpad_open;
+                    self.state.ensure_scratchpad();
                 }
-                if ui
-                    .button("+ Карточка")
-                    .on_hover_text("Новая текстовая карточка по центру")
-                    .clicked()
-                {
-                    self.state.add_text_card_centered();
+
+                let mut theme = self.theme;
+                egui::ComboBox::from_id_salt("lms-theme")
+                    .selected_text(RichText::new(format!("Тема: {}", theme.name())).small())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for candidate in ThemeId::ALL {
+                            ui.selectable_value(&mut theme, candidate, candidate.name());
+                        }
+                    });
+                if theme != self.theme {
+                    let ctx = ui.ctx().clone();
+                    self.set_theme(&ctx, theme);
                 }
-                if ui
-                    .button("+ Терминал")
-                    .on_hover_text("Интерактивная PTY-карточка (ConPTY)")
-                    .clicked()
-                {
-                    self.state.add_terminal_centered();
-                }
-                if ui
-                    .button("+ Runner")
-                    .on_hover_text("Headless-команда с выводом")
-                    .clicked()
-                {
-                    self.state.add_runner_centered();
-                }
-                ui.label(
-                    RichText::new(format!("{:.0}%", self.state.camera.zoom() * 100.0))
-                        .monospace()
-                        .color(self.state.palette.text_weak),
-                );
+
+                egui::Frame::NONE
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0, palette.card_border))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.0}%", self.state.camera.zoom() * 100.0))
+                                .monospace()
+                                .small()
+                                .color(palette.text_weak),
+                        );
+                    });
             });
         });
     }
@@ -1597,18 +1647,15 @@ impl LmsApp {
         let palette = self.state.palette;
         ui.horizontal(|ui| {
             let (label, color) = if let Some(error) = &self.error {
-                (format!("Ошибка: {error}"), Color32::from_rgb(255, 107, 107))
+                (format!("Ошибка: {error}"), palette.danger)
             } else if self.saving {
                 ("Сохранение…".to_owned(), palette.text_weak)
             } else if self.state.dirty {
-                (
-                    "Изменено · автосохранение".to_owned(),
-                    palette.accent_scratch,
-                )
+                ("Изменено · автосохранение".to_owned(), palette.highlight)
             } else if let Some(saved) = self.last_saved_at {
                 (
                     format!("Сохранено {:.0} с назад", saved.elapsed().as_secs_f32()),
-                    palette.accent,
+                    palette.success,
                 )
             } else {
                 (self.status.clone(), palette.text_weak)
@@ -1866,8 +1913,8 @@ impl LmsApp {
             .backdrop_color(Color32::from_black_alpha(150))
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(16, 20, 27))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(48, 58, 78)))
+                    .fill(palette.card_bg)
+                    .stroke(Stroke::new(1.0, palette.card_border_hover))
                     .corner_radius(CornerRadius::same(12)),
             )
             .show(ctx, |ui| {
@@ -1978,9 +2025,11 @@ impl LmsApp {
                                         };
                                         let highlight_format = TextFormat {
                                             font_id: FontId::proportional(13.0),
-                                            color: Color32::WHITE,
-                                            background: Color32::from_rgba_unmultiplied(
-                                                124, 140, 255, 95,
+                                            color: palette.text,
+                                            background: crate::theme::mix(
+                                                palette.card_bg,
+                                                palette.accent,
+                                                0.35,
                                             ),
                                             ..Default::default()
                                         };
@@ -2211,9 +2260,9 @@ impl eframe::App for LmsApp {
             .resizable(false)
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(13, 16, 22))
+                    .fill(self.state.palette.chrome_bg)
                     .inner_margin(Margin::symmetric(12, 8))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 36, 48))),
+                    .stroke(Stroke::new(1.0, self.state.palette.card_border)),
             )
             .show(ui, |ui| self.top_bar(ui));
 
@@ -2221,9 +2270,9 @@ impl eframe::App for LmsApp {
             .resizable(false)
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(11, 14, 19))
+                    .fill(self.state.palette.chrome_bg)
                     .inner_margin(Margin::symmetric(12, 4))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(26, 32, 42))),
+                    .stroke(Stroke::new(1.0, self.state.palette.card_border)),
             )
             .show(ui, |ui| self.status_bar(ui));
 
@@ -2234,9 +2283,9 @@ impl eframe::App for LmsApp {
             .default_size(380.0)
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(15, 19, 26))
+                    .fill(self.state.palette.chrome_bg)
                     .inner_margin(Margin::symmetric(14, 12))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 37, 49))),
+                    .stroke(Stroke::new(1.0, self.state.palette.card_border)),
             )
             .show_collapsible(ui, &mut scratchpad_open, |ui| {
                 self.scratchpad_panel(ui, &mut close_scratchpad)
@@ -2250,9 +2299,9 @@ impl eframe::App for LmsApp {
             .default_size(300.0)
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(14, 18, 24))
+                    .fill(self.state.palette.chrome_bg)
                     .inner_margin(Margin::symmetric(12, 10))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(30, 37, 49))),
+                    .stroke(Stroke::new(1.0, self.state.palette.card_border)),
             )
             .show_collapsible(ui, &mut tree_open, |ui| {
                 self.vault_tree_panel(ui, &mut close_tree)
@@ -2313,7 +2362,7 @@ impl eframe::App for LmsApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        Color32::from_rgb(11, 13, 18).to_normalized_gamma_f32()
+        self.state.palette.canvas_bg.to_normalized_gamma_f32()
     }
 }
 
@@ -2521,6 +2570,98 @@ fn terminal_payload(text: &str) -> Vec<u8> {
     payload.into_bytes()
 }
 
+/// Flat top-bar button: ghost by default, filled with the accent when `primary`.
+///
+/// Drawn by hand because `Button::fill`/`Button::stroke` override egui's
+/// hover and pressed visuals.
+fn bar_button(ui: &mut Ui, label: &str, palette: &Palette, primary: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(13.0),
+        palette.text_weak,
+    );
+    let size = galley.size() + Vec2::new(20.0, 10.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if primary {
+        if response.hovered() {
+            crate::theme::mix(palette.accent, palette.text, 0.14)
+        } else {
+            palette.accent
+        }
+    } else if response.hovered() {
+        crate::theme::mix(palette.chrome_bg, palette.text, 0.10)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let color = if primary {
+        palette.on_accent
+    } else if response.hovered() {
+        palette.text
+    } else {
+        palette.text_weak
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(6), fill);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    response
+}
+
+/// ANSI palette for the terminal cards of a theme.
+fn terminal_palette_for(palette: &Palette) -> TerminalPalette {
+    let rgb = |c: Color32| RgbColor::new(c.r(), c.g(), c.b());
+    let (foreground, background, cursor) = (
+        rgb(palette.text),
+        rgb(palette.canvas_bg),
+        rgb(palette.accent_terminal),
+    );
+    if palette.dark {
+        TerminalPalette::dark(foreground, background, cursor)
+    } else {
+        TerminalPalette::light(foreground, background, cursor)
+    }
+}
+
+/// `%APPDATA%\low-multi-space\theme.txt` (or the XDG config directory).
+fn theme_settings_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("low-multi-space").join("theme.txt"))
+}
+
+/// `LMS_THEME=<id>` wins over the saved theme, which wins over the default.
+fn initial_theme() -> ThemeId {
+    if let Ok(value) = std::env::var("LMS_THEME") {
+        if let Some(theme) = ThemeId::from_id(value.trim()) {
+            return theme;
+        }
+        log::warn!("unknown LMS_THEME value: {value}");
+    }
+    theme_settings_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|value| ThemeId::from_id(value.trim()))
+        .unwrap_or_default()
+}
+
+fn save_theme(theme: ThemeId) {
+    let Some(path) = theme_settings_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            log::warn!("failed to create {}: {error}", dir.display());
+            return;
+        }
+    }
+    if let Err(error) = std::fs::write(&path, theme.id()) {
+        log::warn!("failed to save theme to {}: {error}", path.display());
+    }
+}
+
 fn resolve_vault_root() -> PathBuf {
     if let Ok(value) = std::env::var("LMS_VAULT") {
         if !value.trim().is_empty() {
@@ -2690,6 +2831,7 @@ mod tests {
             state,
             core: CoreBridge::new(ctx.clone()),
             fonts: FontReport::default(),
+            theme: ThemeId::default(),
             vault_root: Some(PathBuf::from(".")),
             requested_root: PathBuf::from("."),
             default_agent: None,
