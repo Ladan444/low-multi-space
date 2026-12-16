@@ -281,6 +281,113 @@ async fn cancel_stops_a_long_command_and_kills_it() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreachable_inputs_do_not_block_the_run() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_root = dir.path().to_path_buf();
+    Vault::open(&vault_root).expect("vault");
+
+    let trigger = CanvasNode::new_trigger(NodeId::new("wft").expect("id"), 0.0, 0.0, 200.0, 120.0);
+    let b = CanvasNode::new_text(
+        NodeId::new("b").expect("id"),
+        300.0,
+        0.0,
+        300.0,
+        200.0,
+        "B body",
+    );
+    let c = CanvasNode::new_text(
+        NodeId::new("c").expect("id"),
+        300.0,
+        300.0,
+        300.0,
+        200.0,
+        "C body",
+    );
+    let mut doc = CanvasFile::default();
+    doc.nodes.extend([trigger.clone(), b.clone(), c.clone()]);
+    // Trigger feeds B; C also feeds B but C is not reachable from the trigger.
+    let doc = linked(doc, &[(0, 1), (2, 1)]);
+
+    let recorder = Arc::new(Recorder::default());
+    let observer: Arc<dyn RunObserver> = recorder.clone();
+    let outcome = run_workflow(
+        RunRequest {
+            vault_root,
+            doc,
+            trigger: trigger.id.clone(),
+        },
+        observer,
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert!(
+        matches!(outcome, RunOutcome::Success { nodes: 2, .. }),
+        "B must run without waiting for the unreachable C: {outcome:?}"
+    );
+    assert_eq!(recorder.status_of(&b.id), Some(NodeStatus::Success));
+    assert_eq!(recorder.status_of(&c.id), None, "C must not run");
+    let warnings = recorder.warnings.lock().expect("warnings");
+    assert!(
+        warnings.iter().any(|warning| warning.contains('1')),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_of_one_trigger_get_unique_log_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault_root = dir.path().to_path_buf();
+    Vault::open(&vault_root).expect("vault");
+
+    let trigger = CanvasNode::new_trigger(NodeId::new("wft").expect("id"), 0.0, 0.0, 200.0, 120.0);
+    let mut cli = CanvasNode::new_runner(
+        NodeId::new("cli").expect("id"),
+        shell_echo_command(),
+        300.0,
+        0.0,
+        400.0,
+        200.0,
+    );
+    cli.set_lms_timeout_secs(30);
+    let mut doc = CanvasFile::default();
+    doc.nodes.push(trigger.clone());
+    doc.nodes.push(cli);
+    let doc = linked_long(&doc, trigger.id.clone(), NodeId::new("cli").expect("id"));
+
+    for _ in 0..2 {
+        let recorder = Arc::new(Recorder::default());
+        let observer: Arc<dyn RunObserver> = recorder.clone();
+        let outcome = run_workflow(
+            RunRequest {
+                vault_root: vault_root.clone(),
+                doc: doc.clone(),
+                trigger: trigger.id.clone(),
+            },
+            observer,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(outcome, RunOutcome::Success { .. }), "{outcome:?}");
+    }
+
+    let logs: Vec<_> = std::fs::read_dir(vault_root.join(".low-multi-space").join("logs"))
+        .expect("logs")
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert_eq!(logs.len(), 2, "each run must keep its own log: {logs:?}");
+}
+
+fn linked_long(doc: &CanvasFile, from: NodeId, to: NodeId) -> CanvasFile {
+    let mut doc = doc.clone();
+    let mut edge = CanvasEdge::new(NodeId::new("edge-long").expect("id"), from, to);
+    edge.from_side = Some(NodeSide::Right);
+    edge.to_side = Some(NodeSide::Left);
+    doc.edges.push(edge);
+    doc
+}
+
 fn runner(id: &str) -> CanvasNode {
     CanvasNode::new_runner(
         NodeId::new(id).expect("id"),

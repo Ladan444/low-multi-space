@@ -1,9 +1,10 @@
 //! Run scheduler: one run per trigger, parallel independent branches,
 //! cancellation that also stops child processes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use lms_types::{CanvasFile, NodeId, NodeValue};
@@ -13,6 +14,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::graph::WorkflowGraph;
 use crate::nodes::{self, NodeEnv, NodeError};
+use crate::time;
+
+/// Sequence for run tags, so two runs in the same millisecond stay distinct.
+static RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Status of a node inside a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,9 +119,20 @@ pub async fn run_workflow(
     ));
 
     let run_nodes = graph.reachable_from(&request.trigger);
+    let run_set: HashSet<NodeId> = run_nodes.iter().cloned().collect();
+    // Only predecessors inside the run count. A card that feeds this node but
+    // is not reachable from the trigger will never run, so waiting for it
+    // would deadlock the branch.
     let mut indegree: HashMap<NodeId, usize> = run_nodes
         .iter()
-        .map(|id| (id.clone(), graph.predecessors(id).len()))
+        .map(|id| {
+            let pending = graph
+                .predecessors(id)
+                .into_iter()
+                .filter(|pred| run_set.contains(pred))
+                .count();
+            (id.clone(), pending)
+        })
         .collect();
     let mut ready: Vec<NodeId> = run_nodes
         .iter()
@@ -125,10 +141,13 @@ pub async fn run_workflow(
         .collect();
     let mut values: HashMap<NodeId, NodeValue> = HashMap::new();
     let mut set: JoinSet<(NodeId, Result<NodeValue, NodeError>, u64)> = JoinSet::new();
+    // Unique per run: two runs of one trigger must not overwrite each other's
+    // log file.
     let run_tag = format!(
-        "{}-{}",
+        "{}-{}-{}",
         request.trigger.as_str(),
-        started.elapsed().as_millis()
+        time::unix_ms_now(),
+        RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
 
     while !ready.is_empty() || !set.is_empty() {
