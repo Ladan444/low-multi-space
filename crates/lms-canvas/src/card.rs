@@ -346,7 +346,6 @@ pub fn show_card(
     }
 
     let mut outcome = CardOutcome::default();
-    let space_down = ui.input(|i| i.key_down(egui::Key::Space));
 
     // Header drag / selection.
     let header_resp = ui.interact(
@@ -364,10 +363,10 @@ pub fn show_card(
     if header_resp.clicked() {
         outcome.clicked = true;
     }
-    if !space_down && header_resp.drag_started_by(egui::PointerButton::Primary) {
+    if header_resp.drag_started_by(egui::PointerButton::Primary) {
         outcome.drag_started = true;
     }
-    if !space_down && header_resp.dragged_by(egui::PointerButton::Primary) {
+    if header_resp.dragged_by(egui::PointerButton::Primary) {
         outcome.drag_delta = header_resp.drag_delta();
     }
     header_resp.context_menu(|ui| card_menu_items(ui, node, &mut outcome.menu));
@@ -528,8 +527,9 @@ pub fn show_card(
     );
 
     // At LOD 0/1 the body is painted, so a body click/drag selects or moves
-    // the card. At LOD 2 the body hosts real widgets and must not be stolen.
-    if lod != Lod::Two && body_rect.width() > 4.0 && body_rect.height() > 4.0 {
+    // the card. At LOD 2 the body hosts real widgets and must not be stolen —
+    // except for groups, whose body is always empty.
+    if (lod != Lod::Two || is_group) && body_rect.width() > 4.0 && body_rect.height() > 4.0 {
         let body_resp = ui.interact(
             Rect::from_min_max(pos2(screen.left(), header.bottom()), screen.max),
             ui.scope_id().with(("lms-card-body-hit", node.id.as_str())),
@@ -538,10 +538,10 @@ pub fn show_card(
         if body_resp.clicked() {
             outcome.clicked = true;
         }
-        if !space_down && body_resp.drag_started_by(egui::PointerButton::Primary) {
+        if body_resp.drag_started_by(egui::PointerButton::Primary) {
             outcome.drag_started = true;
         }
-        if !space_down && body_resp.dragged_by(egui::PointerButton::Primary) {
+        if body_resp.dragged_by(egui::PointerButton::Primary) {
             outcome.drag_delta = body_resp.drag_delta();
         }
         body_resp.context_menu(|ui| card_menu_items(ui, node, &mut outcome.menu));
@@ -678,7 +678,7 @@ pub fn show_card(
         if resize_resp.hovered() || resize_resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
         }
-        if !space_down && resize_resp.dragged_by(egui::PointerButton::Primary) {
+        if resize_resp.dragged_by(egui::PointerButton::Primary) {
             outcome.resize_delta = resize_resp.drag_delta();
         }
     }

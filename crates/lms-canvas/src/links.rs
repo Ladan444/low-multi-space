@@ -9,11 +9,13 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2, pos2};
 use lms_types::{CanvasNode, NodeSide};
 
 /// Radius of a drawn port, in screen pixels.
-pub const PORT_RADIUS: f32 = 4.5;
+pub const PORT_RADIUS: f32 = 5.0;
 /// Radius of the invisible port hit area, in screen pixels.
-pub const PORT_HIT_RADIUS: f32 = 11.0;
+pub const PORT_HIT_RADIUS: f32 = 14.0;
 /// Maximum distance between a click and a curve that still selects a link.
-pub const EDGE_HIT_DISTANCE: f32 = 8.0;
+pub const EDGE_HIT_DISTANCE: f32 = 10.0;
+/// Same, but for the already selected link (easier to grab and delete).
+pub const EDGE_HIT_DISTANCE_SELECTED: f32 = 14.0;
 const CURVE_SEGMENTS: usize = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,19 +110,6 @@ pub fn distance_to_curve(points: [Pos2; 4], point: Pos2) -> f32 {
         let current = cubic_at(points, step as f32 / CURVE_SEGMENTS as f32);
         best = best.min(distance_to_segment(point, previous, current));
         previous = current;
-    }
-    best
-}
-
-/// Nearest sampled point on the curve and the distance to it.
-pub fn closest_point(points: [Pos2; 4], point: Pos2) -> (Pos2, f32) {
-    let mut best = (points[0], f32::INFINITY);
-    for step in 0..=CURVE_SEGMENTS {
-        let candidate = cubic_at(points, step as f32 / CURVE_SEGMENTS as f32);
-        let distance = (point - candidate).length();
-        if distance < best.1 {
-            best = (candidate, distance);
-        }
     }
     best
 }
@@ -238,20 +227,6 @@ mod tests {
         assert!(distance_to_curve(points, on_curve) < 0.5);
         assert!(distance_to_curve(points, pos2(100.0, 40.0)) > EDGE_HIT_DISTANCE);
         assert!(distance_to_curve(points, pos2(100.0, 4.0)) < EDGE_HIT_DISTANCE);
-    }
-
-    #[test]
-    fn closest_point_finds_the_curve_sample() {
-        let from = pos2(0.0, 0.0);
-        let to = pos2(200.0, 0.0);
-        let points = curve_points(from, to);
-        let middle = cubic_at(points, 0.5);
-        let (nearest, distance) = closest_point(points, middle + Vec2::new(0.0, 6.0));
-        assert!(distance <= 6.5, "{distance}");
-        assert!(
-            (nearest - middle).length() <= 12.0,
-            "{nearest:?} vs {middle:?}"
-        );
     }
 
     #[test]
