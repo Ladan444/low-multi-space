@@ -47,6 +47,7 @@ pub struct LmsApp {
     status: String,
     /// Transient undo/redo confirmation shown for two seconds.
     history_notice: Option<(String, Instant)>,
+    cheatsheet_open: bool,
 
     watcher: Option<VaultWatcher>,
     watcher_boot: Option<crossbeam_channel::Receiver<Result<VaultWatcher, String>>>,
@@ -228,10 +229,15 @@ enum SpotlightCommand {
     SaveAll,
     Undo,
     Redo,
+    DuplicateSelection,
+    CopySelection,
+    PasteClipboard,
+    Zoom100,
+    Cheatsheet,
 }
 
 impl SpotlightCommand {
-    const ALL: [(Self, &'static str, &'static str); 10] = [
+    const ALL: [(Self, &'static str, &'static str); 15] = [
         (
             Self::NewCard,
             "Новая карточка",
@@ -281,6 +287,31 @@ impl SpotlightCommand {
             Self::Redo,
             "Повторить",
             "Шаг вперёд по истории холста (Ctrl+Shift+Z / Ctrl+Y)",
+        ),
+        (
+            Self::DuplicateSelection,
+            "Дублировать выделенное",
+            "Копии карточек со сдвигом +36 и связи между ними (Ctrl+D)",
+        ),
+        (
+            Self::CopySelection,
+            "Копировать",
+            "Выделенные карточки и связи в буфер (Ctrl+C)",
+        ),
+        (
+            Self::PasteClipboard,
+            "Вставить",
+            "Вставка буфера по курсору (Ctrl+V / Ctrl+Shift+V)",
+        ),
+        (
+            Self::Zoom100,
+            "Масштаб 100%",
+            "Сбросить зум холста (Ctrl+0)",
+        ),
+        (
+            Self::Cheatsheet,
+            "Справка по клавишам",
+            "Все горячие клавиши холста (F1)",
         ),
     ];
 }
@@ -412,6 +443,7 @@ impl LmsApp {
             error,
             status: "Инициализация…".to_owned(),
             history_notice: None,
+            cheatsheet_open: false,
             watcher: None,
             watcher_boot: None,
             index_entries: Vec::new(),
@@ -829,6 +861,16 @@ impl LmsApp {
             return;
         }
 
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            self.cheatsheet_open = !self.cheatsheet_open;
+        }
+        if self.cheatsheet_open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.cheatsheet_open = false;
+            }
+            return;
+        }
+
         // Undo/redo. A focused text field (or the PTY) owns these keys, so the
         // shell only takes them when egui does not want keyboard input.
         if !ctx.egui_wants_keyboard_input() && !self.state.terminal_focused() {
@@ -841,6 +883,10 @@ impl LmsApp {
             } else if undo {
                 self.undo();
             }
+        }
+
+        if !ctx.egui_wants_keyboard_input() && !self.state.terminal_focused() {
+            self.handle_editing_shortcuts(ctx);
         }
 
         if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::S)) {
@@ -1099,7 +1145,7 @@ impl LmsApp {
             .collect()
     }
 
-    fn activate_spotlight(&mut self, item: SpotlightItem) {
+    fn activate_spotlight(&mut self, item: SpotlightItem, ctx: &egui::Context) {
         match item {
             SpotlightItem::Note { rel_path, .. } => {
                 self.open_note(&rel_path);
@@ -1121,13 +1167,13 @@ impl LmsApp {
                 self.status = format!("фильтр по тегу #{tag}");
             }
             SpotlightItem::Command { command, .. } => {
-                self.run_command(command);
+                self.run_command(command, ctx);
                 self.close_spotlight();
             }
         }
     }
 
-    fn run_command(&mut self, command: SpotlightCommand) {
+    fn run_command(&mut self, command: SpotlightCommand, ctx: &egui::Context) {
         match command {
             SpotlightCommand::NewCard => {
                 self.state.add_text_card_centered();
@@ -1153,6 +1199,14 @@ impl LmsApp {
             SpotlightCommand::SaveAll => self.save_all(),
             SpotlightCommand::Undo => self.undo(),
             SpotlightCommand::Redo => self.redo(),
+            SpotlightCommand::DuplicateSelection => self.duplicate_selection(),
+            SpotlightCommand::CopySelection => self.copy_selection(ctx),
+            SpotlightCommand::PasteClipboard => self.paste_clipboard(ctx),
+            SpotlightCommand::Zoom100 => {
+                self.state.camera.set_zoom_immediate(1.0);
+                self.status = "Масштаб: 100%".to_owned();
+            }
+            SpotlightCommand::Cheatsheet => self.cheatsheet_open = true,
         }
     }
 
@@ -1289,6 +1343,129 @@ impl LmsApp {
             }
         }
         self.doc_dirty_since = Some(Instant::now());
+    }
+
+    /// Clipboard, duplicate, zoom and arrow-key shortcuts for the canvas.
+    fn handle_editing_shortcuts(&mut self, ctx: &egui::Context) {
+        let (copy, cut, paste) = ctx.input(|input| {
+            let mut copy = false;
+            let mut cut = false;
+            let mut paste = false;
+            for event in &input.events {
+                match event {
+                    egui::Event::Copy => copy = true,
+                    egui::Event::Cut => cut = true,
+                    egui::Event::Paste(_) => paste = true,
+                    _ => {}
+                }
+            }
+            (copy, cut, paste)
+        });
+        if copy {
+            self.copy_selection(ctx);
+        }
+        if cut {
+            self.cut_selection(ctx);
+        }
+        // Ctrl+Shift+V is handled as a key because plain Ctrl+V may be eaten by
+        // the OS clipboard shortcut and arrive as Event::Paste instead.
+        let shift_paste =
+            ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V));
+        if paste || shift_paste {
+            self.paste_clipboard(ctx);
+        }
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
+            self.duplicate_selection();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Num0)) {
+            self.state.camera.set_zoom_immediate(1.0);
+            self.status = "Масштаб: 100%".to_owned();
+        }
+
+        let (fit, center) = shift_digit_shortcuts(ctx);
+        if fit {
+            self.state.fit_camera();
+        }
+        if center {
+            self.center_selection();
+        }
+
+        // Arrow keys move the selection: 10 world px, or 1 with Shift.
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let (modifiers, step) = if shift {
+            (Modifiers::SHIFT, 1.0)
+        } else {
+            (Modifiers::NONE, 10.0)
+        };
+        let mut dx = 0.0;
+        let mut dy = 0.0;
+        if ctx.input_mut(|i| i.consume_key(modifiers, Key::ArrowLeft)) {
+            dx -= step;
+        }
+        if ctx.input_mut(|i| i.consume_key(modifiers, Key::ArrowRight)) {
+            dx += step;
+        }
+        if ctx.input_mut(|i| i.consume_key(modifiers, Key::ArrowUp)) {
+            dy -= step;
+        }
+        if ctx.input_mut(|i| i.consume_key(modifiers, Key::ArrowDown)) {
+            dy += step;
+        }
+        if dx != 0.0 || dy != 0.0 {
+            self.nudge_selection(dx, dy);
+        }
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        if !self.state.copy_selection() {
+            return;
+        }
+        ctx.copy_text(self.state.clipboard_external_text());
+        self.status = format!("Скопировано · {}", self.state.clipboard_summary());
+    }
+
+    fn cut_selection(&mut self, ctx: &egui::Context) {
+        if !self.state.cut_selection() {
+            return;
+        }
+        if !self.state.clipboard_is_empty() {
+            ctx.copy_text(self.state.clipboard_external_text());
+        }
+        self.status = format!("Вырезано · {}", self.state.clipboard_summary());
+        self.doc_dirty_since = Some(Instant::now());
+    }
+
+    fn paste_clipboard(&mut self, ctx: &egui::Context) {
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let viewport = self.state.viewport();
+        let at = match pointer {
+            Some(pos) if viewport.contains(pos) => self.state.camera.screen_to_world(pos, viewport),
+            _ => self.state.viewport_center_world(),
+        };
+        if let Some(ids) = self.state.paste_clipboard(at) {
+            self.status = format!("Вставлено: {} карточек", ids.len());
+            self.doc_dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn duplicate_selection(&mut self) {
+        if self.state.duplicate_selection() {
+            self.status = "Дублировано".to_owned();
+            self.doc_dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn nudge_selection(&mut self, dx: f64, dy: f64) {
+        if self.state.nudge_selection(dx, dy) {
+            self.doc_dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn center_selection(&mut self) {
+        if self.state.center_selection() {
+            self.status = "Центр по выделению".to_owned();
+        }
     }
 
     fn maybe_autorun_workflow(&mut self) {
@@ -2000,6 +2177,82 @@ impl LmsApp {
         self.vault_selected = selected;
     }
 
+    fn show_cheatsheet(&mut self, ctx: &egui::Context) {
+        if !self.cheatsheet_open {
+            return;
+        }
+        let palette = self.state.palette;
+        let screen = ctx.content_rect();
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            Id::unique("lms-cheatsheet-dim"),
+        ))
+        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+
+        let mut close = false;
+        egui::Area::new(Id::unique("lms-cheatsheet"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(palette.card_bg)
+                    .stroke(Stroke::new(1.0, palette.card_border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(18, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(560.0);
+                        ui.label(
+                            RichText::new("Горячие клавиши")
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.separator();
+                        ui.columns(2, |columns| {
+                            shortcut_row(&mut columns[0], &palette, "Ctrl+Z", "Отменить");
+                            shortcut_row(&mut columns[0], &palette, "Ctrl+Shift+Z", "Повторить");
+                            shortcut_row(
+                                &mut columns[0],
+                                &palette,
+                                "Ctrl+D",
+                                "Дублировать выбранное",
+                            );
+                            shortcut_row(
+                                &mut columns[0],
+                                &palette,
+                                "Ctrl+C / Ctrl+X",
+                                "Копировать / вырезать",
+                            );
+                            shortcut_row(&mut columns[0], &palette, "Ctrl+V", "Вставить в курсор");
+                            shortcut_row(&mut columns[0], &palette, "Delete", "Удалить выбранное");
+
+                            shortcut_row(&mut columns[1], &palette, "← ↑ ↓ →", "Сдвиг на 10");
+                            shortcut_row(
+                                &mut columns[1],
+                                &palette,
+                                "Shift + стрелки",
+                                "Сдвиг на 1",
+                            );
+                            shortcut_row(&mut columns[1], &palette, "Ctrl+0", "Масштаб 100%");
+                            shortcut_row(&mut columns[1], &palette, "Shift+1", "Вписать холст");
+                            shortcut_row(
+                                &mut columns[1],
+                                &palette,
+                                "Shift+2",
+                                "Центр по выделению",
+                            );
+                            shortcut_row(&mut columns[1], &palette, "F1", "Эта справка");
+                        });
+                        ui.add_space(8.0);
+                        if ui.button("Понятно").clicked() {
+                            close = true;
+                        }
+                    });
+            });
+        if close {
+            self.cheatsheet_open = false;
+        }
+    }
+
     fn show_spotlight(&mut self, ctx: &egui::Context) {
         if !self.spotlight.open {
             return;
@@ -2175,7 +2428,7 @@ impl LmsApp {
                         if self.spotlight.activate {
                             self.spotlight.activate = false;
                             if let Some(item) = items.get(self.spotlight.selected).cloned() {
-                                self.activate_spotlight(item);
+                                self.activate_spotlight(item, ctx);
                             }
                         }
                     });
@@ -2435,6 +2688,7 @@ impl eframe::App for LmsApp {
         self.take_save_shortcut(&ctx);
         self.tick_spotlight_search(&ctx);
         self.show_spotlight(&ctx);
+        self.show_cheatsheet(&ctx);
         self.perf_panel(&ctx);
         self.autosave(&ctx);
         self.perf
@@ -2672,6 +2926,18 @@ fn terminal_payload(text: &str) -> Vec<u8> {
 ///
 /// Drawn by hand because `Button::fill`/`Button::stroke` override egui's
 /// hover and pressed visuals.
+fn shortcut_row(ui: &mut Ui, palette: &Palette, keys: &str, action: &str) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(keys)
+                .monospace()
+                .small()
+                .color(palette.text_weak),
+        );
+        ui.label(RichText::new(action).small().color(palette.text_faint));
+    });
+}
+
 fn bar_button(ui: &mut Ui, label: &str, palette: &Palette, primary: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
@@ -2758,6 +3024,35 @@ fn save_theme(theme: ThemeId) {
     if let Err(error) = std::fs::write(&path, theme.id()) {
         log::warn!("failed to save theme to {}: {error}", path.display());
     }
+}
+
+/// `Shift+1` / `Shift+2` arrive with a layout-dependent logical key, so the
+/// physical digit is the reliable signal (egui-winit maps Digit* to Num*).
+fn shift_digit_shortcuts(ctx: &egui::Context) -> (bool, bool) {
+    ctx.input(|input| {
+        let mut fit = false;
+        let mut center = false;
+        for event in &input.events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                if !modifiers.shift || modifiers.ctrl || modifiers.alt {
+                    continue;
+                }
+                match physical_key.unwrap_or(*key) {
+                    Key::Num1 => fit = true,
+                    Key::Num2 => center = true,
+                    _ => {}
+                }
+            }
+        }
+        (fit, center)
+    })
 }
 
 fn resolve_vault_root() -> PathBuf {
@@ -2947,6 +3242,7 @@ mod tests {
             error: None,
             status: String::new(),
             history_notice: None,
+            cheatsheet_open: false,
             watcher: None,
             watcher_boot: None,
             index_entries: entries,
@@ -3152,5 +3448,289 @@ mod tests {
         assert_eq!(SpotlightTab::Commands.next(), SpotlightTab::All);
         assert_eq!(slugify("  # План: MVP / старт  "), "План-MVP-старт");
         assert_eq!(slugify(""), "Заметка");
+    }
+    fn key_event(key: Key, physical_key: Option<Key>, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn shortcut_frame(ctx: &egui::Context, app: &mut LmsApp, events: Vec<egui::Event>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        // egui-winit emits ModifiersChanged separately; mirror that for the
+        // effective modifiers of the simulated key events.
+        let modifiers = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut all = Vec::with_capacity(events.len() + 1);
+        if modifiers != Modifiers::default() {
+            all.push(egui::Event::ModifiersChanged(modifiers));
+        }
+        all.extend(events);
+        raw.events = all;
+        let mut output = ctx.run_ui(raw, |_ui| app.handle_shortcuts(ctx));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn f1_opens_the_cheatsheet_and_escape_closes_it() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.spotlight.open = false;
+        assert!(!app.cheatsheet_open);
+
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::F1, None, Modifiers::NONE)],
+        );
+        assert!(app.cheatsheet_open);
+
+        // Rendering the overlay must not panic.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            app.show_cheatsheet(&ctx);
+        });
+        output.textures_delta.clear();
+
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::Escape, None, Modifiers::NONE)],
+        );
+        assert!(!app.cheatsheet_open);
+    }
+
+    fn shift_digits(
+        ctx: &egui::Context,
+        key: Key,
+        physical: Key,
+        modifiers: Modifiers,
+    ) -> (bool, bool) {
+        let mut raw = egui::RawInput::default();
+        raw.events = vec![key_event(key, Some(physical), modifiers)];
+        let mut result = (false, false);
+        let mut output = ctx.run_ui(raw, |_ui| {
+            result = shift_digit_shortcuts(ctx);
+        });
+        output.textures_delta.clear();
+        result
+    }
+
+    #[test]
+    fn shift_digits_use_the_physical_key() {
+        let ctx = egui::Context::default();
+        assert_eq!(
+            shift_digits(&ctx, Key::Exclamationmark, Key::Num1, Modifiers::SHIFT),
+            (true, false)
+        );
+        assert_eq!(
+            shift_digits(&ctx, Key::Num2, Key::Num2, Modifiers::SHIFT),
+            (false, true)
+        );
+        assert_eq!(
+            shift_digits(&ctx, Key::Num1, Key::Num1, Modifiers::NONE),
+            (false, false),
+            "Shift is required"
+        );
+    }
+
+    #[test]
+    fn canvas_shortcuts_zoom_duplicate_nudge_copy_and_paste() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.spotlight.open = false;
+        let id = NodeId::new("scratch-test").expect("id");
+        app.state.selection.clear();
+        app.state.selection.insert(id.clone());
+        app.state.camera.set_zoom_immediate(2.2);
+
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::Num0, Some(Key::Num0), Modifiers::COMMAND)],
+        );
+        assert!((app.state.camera.zoom() - 1.0).abs() < f32::EPSILON);
+
+        let before = app.state.doc.nodes.len();
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::D, Some(Key::D), Modifiers::COMMAND)],
+        );
+        assert_eq!(app.state.doc.nodes.len(), before + 1);
+        let duplicate = app
+            .state
+            .selection
+            .iter()
+            .next()
+            .cloned()
+            .expect("duplicate selected");
+        let x = app.state.doc.node(&duplicate).expect("node").x;
+        let y = app.state.doc.node(&duplicate).expect("node").y;
+        assert!((x - (-384.0)).abs() < 0.01, "copy offset: {x}");
+        assert!((y - (-204.0)).abs() < 0.01, "copy offset: {y}");
+
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::ArrowRight, None, Modifiers::NONE)],
+        );
+        assert_eq!(app.state.doc.node(&duplicate).expect("node").x, x + 10.0);
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::ArrowDown, None, Modifiers::SHIFT)],
+        );
+        assert_eq!(app.state.doc.node(&duplicate).expect("node").y, y + 1.0);
+
+        shortcut_frame(&ctx, &mut app, vec![egui::Event::Copy]);
+        assert!(!app.state.clipboard_is_empty());
+        let nodes = app.state.doc.nodes.len();
+        shortcut_frame(&ctx, &mut app, vec![egui::Event::Paste("x".to_owned())]);
+        assert_eq!(app.state.doc.nodes.len(), nodes + 1);
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(
+                Key::V,
+                Some(Key::V),
+                Modifiers::COMMAND | Modifiers::SHIFT,
+            )],
+        );
+        assert_eq!(
+            app.state.doc.nodes.len(),
+            nodes + 2,
+            "Ctrl+Shift+V pastes too"
+        );
+    }
+
+    fn focused_frame(
+        ctx: &egui::Context,
+        app: &mut LmsApp,
+        buffer: &mut String,
+        events: Vec<egui::Event>,
+    ) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        raw.events = events;
+        let mut output = ctx.run_ui(raw, |ui| {
+            ui.add(TextEdit::singleline(buffer)).request_focus();
+            app.handle_shortcuts(ctx);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn clipboard_shortcuts_yield_to_a_focused_text_field() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.spotlight.open = false;
+        app.state.selection.clear();
+        app.state
+            .selection
+            .insert(NodeId::new("scratch-test").expect("id"));
+        assert!(app.state.copy_selection());
+        let clipboard_before = app.state.clipboard_summary();
+        let nodes_before = app.state.doc.nodes.len();
+
+        let mut buffer = String::new();
+        focused_frame(&ctx, &mut app, &mut buffer, Vec::new());
+        focused_frame(
+            &ctx,
+            &mut app,
+            &mut buffer,
+            vec![egui::Event::Paste("вставка".to_owned())],
+        );
+        assert_eq!(
+            app.state.doc.nodes.len(),
+            nodes_before,
+            "paste stays in the field"
+        );
+        assert_eq!(buffer, "вставка");
+        assert_eq!(app.state.clipboard_summary(), clipboard_before);
+
+        focused_frame(&ctx, &mut app, &mut buffer, vec![egui::Event::Copy]);
+        assert_eq!(
+            app.state.clipboard_summary(),
+            clipboard_before,
+            "copy in a text field does not touch the canvas clipboard"
+        );
+
+        let selected = app
+            .state
+            .selection
+            .iter()
+            .next()
+            .cloned()
+            .expect("selected card");
+        let x = app.state.doc.node(&selected).expect("node").x;
+        focused_frame(
+            &ctx,
+            &mut app,
+            &mut buffer,
+            vec![key_event(Key::D, Some(Key::D), Modifiers::COMMAND)],
+        );
+        focused_frame(
+            &ctx,
+            &mut app,
+            &mut buffer,
+            vec![key_event(Key::ArrowRight, None, Modifiers::NONE)],
+        );
+        assert_eq!(
+            app.state.doc.nodes.len(),
+            nodes_before,
+            "Ctrl+D stays in the field"
+        );
+        assert_eq!(app.state.doc.node(&selected).expect("node").x, x);
+    }
+
+    #[test]
+    fn terminal_focus_keeps_canvas_shortcuts_out() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.spotlight.open = false;
+        let terminal = NodeId::new("terminal-test").expect("id");
+        app.state.focus_terminal(&terminal);
+        app.state.selection.clear();
+        app.state.selection.insert(terminal.clone());
+        let x = app.state.doc.node(&terminal).expect("terminal").x;
+        let nodes = app.state.doc.nodes.len();
+
+        shortcut_frame(&ctx, &mut app, vec![egui::Event::Copy]);
+        shortcut_frame(&ctx, &mut app, vec![egui::Event::Paste("x".to_owned())]);
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::D, Some(Key::D), Modifiers::COMMAND)],
+        );
+        shortcut_frame(
+            &ctx,
+            &mut app,
+            vec![key_event(Key::ArrowRight, None, Modifiers::NONE)],
+        );
+
+        assert!(app.state.clipboard_is_empty());
+        assert_eq!(app.state.doc.nodes.len(), nodes);
+        assert_eq!(app.state.doc.node(&terminal).expect("terminal").x, x);
     }
 }

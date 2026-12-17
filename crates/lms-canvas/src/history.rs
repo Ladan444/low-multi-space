@@ -14,6 +14,8 @@ use lms_types::{CanvasEdge, CanvasFile, CanvasNode, NodeId};
 pub const MAX_ENTRIES: usize = 200;
 /// Idle time after which a text/command edit is committed as one record.
 pub const TEXT_MERGE_WINDOW: Duration = Duration::from_millis(1_000);
+/// Idle time after which a burst of arrow-key nudges is committed.
+pub const NUDGE_MERGE_WINDOW: Duration = Duration::from_millis(300);
 
 /// Direction of a diff application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

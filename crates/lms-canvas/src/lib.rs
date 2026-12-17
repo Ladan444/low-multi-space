@@ -25,4 +25,4 @@ pub use links::{PortKind, curve_points, distance_to_curve, port_pos};
 pub use lod::{LOD_ONE_ZOOM, LOD_TWO_ZOOM, Lod};
 pub use minimap::{map_to_world, padded_world, world_to_map};
 pub use palette::{Palette, ThemeId};
-pub use state::{CanvasRequest, CanvasState, CanvasStats};
+pub use state::{CanvasClipboard, CanvasRequest, CanvasState, CanvasStats};

@@ -18,7 +18,8 @@ use crate::camera::Camera;
 use crate::card::{self, CardMenuCommand, CardRuntime};
 use crate::grid;
 use crate::history::{
-    self, Change, Direction, EditKind, History, HistoryReport, TEXT_MERGE_WINDOW,
+    self, Change, Direction, EditKind, History, HistoryReport, NUDGE_MERGE_WINDOW,
+    TEXT_MERGE_WINDOW,
 };
 use crate::links::{self, PortKind};
 use crate::lod::Lod;
@@ -83,6 +84,40 @@ pub enum CanvasRequest {
     },
 }
 
+/// In-memory clipboard for cards and the links between them.
+///
+/// The OS clipboard only carries a human-readable summary plus a JSON copy with
+/// the `lms:cards` marker; the internal buffer is authoritative for paste.
+#[derive(Debug, Clone, Default)]
+pub struct CanvasClipboard {
+    pub nodes: Vec<CanvasNode>,
+    pub edges: Vec<CanvasEdge>,
+}
+
+impl CanvasClipboard {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "LOW-MULTI-SPACE: {} карточек, {} связей",
+            self.nodes.len(),
+            self.edges.len()
+        )
+    }
+
+    /// Human summary first, then a JSON payload tagged with `lms:cards`.
+    pub fn external_text(&self) -> String {
+        let payload = serde_json::json!({
+            "lms:cards": 1,
+            "nodes": self.nodes,
+            "edges": self.edges,
+        });
+        format!("{}\n{}", self.summary(), payload)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CanvasStats {
     pub total_nodes: usize,
@@ -140,6 +175,7 @@ pub struct CanvasState {
     bg_menu_at: Option<WorldPos>,
     notice: Option<String>,
     history: History,
+    clipboard: CanvasClipboard,
 }
 
 /// In-progress link drag. `anchor` is the card the gesture started from and
@@ -215,6 +251,7 @@ impl CanvasState {
             bg_menu_at: None,
             notice: None,
             history: History::default(),
+            clipboard: CanvasClipboard::default(),
         }
     }
 
@@ -802,6 +839,206 @@ impl CanvasState {
         self.dirty = true;
         self.history_commit();
         Some(new_id)
+    }
+
+    /// Duplicate every selected card (+36,+36) and the links between the copies
+    /// as one history record. The selection moves to the new cards.
+    pub fn duplicate_selection(&mut self) -> bool {
+        let ids: Vec<NodeId> = self.selection.iter().cloned().collect();
+        if ids.is_empty() {
+            return false;
+        }
+        self.start_transaction("Дублирование");
+        let mut map: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut copies = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let Some(node) = self.doc.node(id) else {
+                continue;
+            };
+            let mut copy = node.clone();
+            copy.id = NodeId::new_random();
+            copy.x += 36.0;
+            copy.y += 36.0;
+            map.insert(id.clone(), copy.id.clone());
+            copies.push(copy);
+        }
+        let mut created = Vec::with_capacity(copies.len());
+        for copy in copies {
+            let id = copy.id.clone();
+            let runtime = CardRuntime::for_node(&copy);
+            self.doc.nodes.push(copy);
+            self.runtime.insert(id.clone(), runtime);
+            created.push(id);
+        }
+        let duplicated_edges: Vec<CanvasEdge> = self
+            .doc
+            .edges
+            .iter()
+            .filter(|edge| map.contains_key(&edge.from_node) && map.contains_key(&edge.to_node))
+            .filter_map(|edge| {
+                let from = map.get(&edge.from_node)?;
+                let to = map.get(&edge.to_node)?;
+                let mut copy = edge.clone();
+                copy.id = NodeId::new_random();
+                copy.from_node = from.clone();
+                copy.to_node = to.clone();
+                Some(copy)
+            })
+            .collect();
+        self.doc.edges.extend(duplicated_edges);
+        self.selection = created.iter().cloned().collect();
+        self.selected_edge = None;
+        self.dirty = true;
+        self.end_transaction();
+        true
+    }
+
+    /// Snapshot the selected cards and the links that connect them.
+    fn collect_clipboard(&self) -> CanvasClipboard {
+        let nodes: Vec<CanvasNode> = self
+            .doc
+            .nodes
+            .iter()
+            .filter(|node| self.selection.contains(&node.id))
+            .cloned()
+            .collect();
+        let ids: BTreeSet<&NodeId> = nodes.iter().map(|node| &node.id).collect();
+        let edges = self
+            .doc
+            .edges
+            .iter()
+            .filter(|edge| ids.contains(&edge.from_node) && ids.contains(&edge.to_node))
+            .cloned()
+            .collect();
+        CanvasClipboard { nodes, edges }
+    }
+
+    /// Copy the selection into the in-memory clipboard.
+    pub fn copy_selection(&mut self) -> bool {
+        let next = self.collect_clipboard();
+        if next.is_empty() {
+            return false;
+        }
+        self.clipboard = next;
+        true
+    }
+
+    /// Copy the selection and delete it as one `Вырезание` history record.
+    pub fn cut_selection(&mut self) -> bool {
+        if self.selection.is_empty() && self.selected_edge.is_none() {
+            return false;
+        }
+        let next = self.collect_clipboard();
+        self.clipboard = next;
+        let edge_only = self.selected_edge.clone();
+        self.start_transaction("Вырезание");
+        let removed_nodes = self.delete_selected();
+        if !removed_nodes {
+            if let Some(edge) = edge_only {
+                self.remove_edge(&edge);
+            }
+        }
+        self.end_transaction();
+        true
+    }
+
+    /// Text for the OS clipboard: a readable summary plus JSON tagged `lms:cards`.
+    pub fn clipboard_external_text(&self) -> String {
+        self.clipboard.external_text()
+    }
+
+    pub fn clipboard_summary(&self) -> String {
+        self.clipboard.summary()
+    }
+
+    pub fn clipboard_is_empty(&self) -> bool {
+        self.clipboard.is_empty()
+    }
+
+    /// Paste the clipboard centred on `at` with fresh ids for cards and links.
+    pub fn paste_clipboard(&mut self, at: WorldPos) -> Option<Vec<NodeId>> {
+        if self.clipboard.is_empty() {
+            return None;
+        }
+        let source = self.clipboard.clone();
+        let center = clipboard_center(&source)?;
+        let dx = at.x - center.x;
+        let dy = at.y - center.y;
+
+        self.start_transaction("Вставка");
+        let mut map: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut pasted = Vec::with_capacity(source.nodes.len());
+        for node in &source.nodes {
+            let mut node = node.clone();
+            let id = NodeId::new_random();
+            map.insert(node.id.clone(), id.clone());
+            node.id = id.clone();
+            node.x += dx;
+            node.y += dy;
+            let runtime = CardRuntime::for_node(&node);
+            self.doc.nodes.push(node);
+            self.runtime.insert(id.clone(), runtime);
+            pasted.push(id);
+        }
+        let mut edges = Vec::with_capacity(source.edges.len());
+        for edge in &source.edges {
+            let (Some(from), Some(to)) = (map.get(&edge.from_node), map.get(&edge.to_node)) else {
+                continue;
+            };
+            let mut edge = edge.clone();
+            edge.id = NodeId::new_random();
+            edge.from_node = from.clone();
+            edge.to_node = to.clone();
+            edges.push(edge);
+        }
+        self.doc.edges.extend(edges);
+        self.selection = pasted.iter().cloned().collect();
+        self.selected_edge = None;
+        self.dirty = true;
+        self.end_transaction();
+        Some(pasted)
+    }
+
+    /// Move the selection by a world-space delta, merged for 300 ms.
+    pub fn nudge_selection(&mut self, dx: f64, dy: f64) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        self.history_begin(EditKind::Nudge, "Сдвиг", None);
+        for id in &self.selection {
+            if let Some(node) = self.doc.node_mut(id) {
+                node.x += dx;
+                node.y += dy;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Put the selection's bounding box centre into the viewport centre.
+    pub fn center_selection(&mut self) -> bool {
+        let mut bounds: Option<(f64, f64, f64, f64)> = None;
+        for id in &self.selection {
+            let Some(node) = self.doc.node(id) else {
+                continue;
+            };
+            let (min_x, min_y, max_x, max_y) = bounds.get_or_insert((
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ));
+            *min_x = min_x.min(node.x);
+            *min_y = min_y.min(node.y);
+            *max_x = max_x.max(node.x + node.width);
+            *max_y = max_y.max(node.y + node.height);
+        }
+        let Some((min_x, min_y, max_x, max_y)) = bounds else {
+            return false;
+        };
+        self.camera
+            .set_center_immediate(WorldPos::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5));
+        true
     }
 
     /// Stop the PTY process and drop the card (context menu action).
@@ -2473,6 +2710,15 @@ impl CanvasState {
                 ctx.request_repaint_after(TEXT_MERGE_WINDOW - self.history.pending_idle());
             }
         }
+        // A burst of arrow-key nudges is one record.
+        if self.history.pending_kind() == Some(EditKind::Nudge) {
+            let idle = self.history.pending_idle();
+            if idle >= NUDGE_MERGE_WINDOW {
+                self.history_commit();
+            } else {
+                ctx.request_repaint_after(NUDGE_MERGE_WINDOW - idle);
+            }
+        }
 
         self.rename_dialog(&ctx);
         self.show_edge_menu(&ctx);
@@ -2592,6 +2838,23 @@ fn collect_terminal_input(ctx: &egui::Context) -> Vec<u8> {
         }
     });
     out
+}
+
+fn clipboard_center(clipboard: &CanvasClipboard) -> Option<WorldPos> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for node in &clipboard.nodes {
+        min_x = min_x.min(node.x);
+        min_y = min_y.min(node.y);
+        max_x = max_x.max(node.x + node.width);
+        max_y = max_y.max(node.y + node.height);
+    }
+    if clipboard.nodes.is_empty() {
+        return None;
+    }
+    Some(WorldPos::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5))
 }
 
 #[cfg(test)]
@@ -4226,5 +4489,156 @@ mod tests {
         state.undo().expect("undo the first chunk");
         assert_eq!(state.doc, original);
         assert!(state.can_redo());
+    }
+    #[test]
+    fn duplicate_selection_copies_cards_and_inner_edges_in_one_record() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        state.connect_ports(&a, &b).expect("edge");
+        state.selection = [a.clone(), b.clone()].into_iter().collect();
+        state.history.clear();
+        let original = state.doc.clone();
+
+        assert!(state.duplicate_selection());
+        assert_eq!(state.doc.nodes.len(), 4);
+        assert_eq!(state.doc.edges.len(), 2);
+        assert_eq!(state.selection.len(), 2);
+        for id in &state.selection {
+            assert!(!original.nodes.iter().any(|node| &node.id == id));
+            let copy = state.doc.node(id).expect("copy");
+            let source = original
+                .nodes
+                .iter()
+                .find(|node| node.x + 36.0 == copy.x && node.y + 36.0 == copy.y)
+                .expect("source at -36");
+            assert_ne!(source.id, copy.id);
+        }
+        let copied_edge = state.doc.edges[1].clone();
+        assert!(state.selection.contains(&copied_edge.from_node));
+        assert!(state.selection.contains(&copied_edge.to_node));
+
+        assert_eq!(state.history.undo_len(), 1, "duplication is one record");
+        state.undo().expect("undo duplication");
+        assert_eq!(state.doc, original);
+        state.redo().expect("redo duplication");
+        assert_eq!(state.doc.nodes.len(), 4);
+    }
+
+    #[test]
+    fn copy_and_paste_recreates_ids_links_and_runtime() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        state.connect_ports(&a, &b).expect("edge");
+        state.selection = [a.clone(), b.clone()].into_iter().collect();
+        let original = state.doc.clone();
+
+        assert!(state.copy_selection());
+        assert!(!state.clipboard_is_empty());
+        let external = state.clipboard_external_text();
+        assert!(external.contains("lms:cards"), "marker for outside paste");
+        assert!(external.contains("LOW-MULTI-SPACE"));
+        assert_eq!(state.history.undo_len(), 3, "copy is not a history step");
+
+        state.history.clear();
+        let at = WorldPos::new(1000.0, 500.0);
+        let pasted = state.paste_clipboard(at).expect("paste");
+        assert_eq!(pasted.len(), 2);
+        assert_eq!(state.doc.nodes.len(), 4);
+        assert_eq!(state.doc.edges.len(), 2);
+        for id in &pasted {
+            assert!(!original.nodes.iter().any(|node| &node.id == id));
+            assert!(state.runtime.contains_key(id), "pasted card has runtime");
+            assert!(state.selection.contains(id));
+        }
+        let pasted_nodes: Vec<&CanvasNode> =
+            pasted.iter().filter_map(|id| state.doc.node(id)).collect();
+        let cx = pasted_nodes.iter().map(|node| node.x).sum::<f64>() / pasted_nodes.len() as f64;
+        let cy = pasted_nodes.iter().map(|node| node.y).sum::<f64>() / pasted_nodes.len() as f64;
+        assert!(
+            (cx - at.x + 160.0).abs() < 1.0,
+            "group centred on the cursor"
+        );
+        assert!((cy - at.y + 110.0).abs() < 1.0);
+        let pasted_edge = &state.doc.edges[1];
+        assert!(state.selection.contains(&pasted_edge.from_node));
+        assert!(state.selection.contains(&pasted_edge.to_node));
+
+        state.undo().expect("undo paste");
+        assert_eq!(state.doc.nodes.len(), 2);
+        assert_eq!(state.doc.edges.len(), 1);
+        assert!(!state.runtime.contains_key(&pasted[0]));
+    }
+
+    #[test]
+    fn cut_then_paste_uses_new_ids_and_undo_restores() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        state.connect_ports(&a, &b).expect("edge");
+        state.selection = [a.clone(), b.clone()].into_iter().collect();
+        let original = state.doc.clone();
+        state.history.clear();
+
+        assert!(state.cut_selection());
+        assert!(state.doc.nodes.is_empty());
+        assert!(state.doc.edges.is_empty());
+        assert!(!state.clipboard_is_empty());
+        assert_eq!(state.history.undo_len(), 1, "cut is one record");
+        assert_eq!(state.history.undo_label(), Some("Вырезание"));
+        state.undo().expect("undo cut");
+        assert_eq!(state.doc, original);
+
+        let pasted = state
+            .paste_clipboard(WorldPos::new(300.0, 300.0))
+            .expect("paste");
+        assert_eq!(pasted.len(), 2);
+        assert!(
+            pasted
+                .iter()
+                .all(|id| { !original.nodes.iter().any(|node| &node.id == id) })
+        );
+        assert_eq!(state.doc.nodes.len(), 4, "cut left the originals in place");
+        assert_eq!(state.doc.edges.len(), 2);
+    }
+
+    #[test]
+    fn nudges_use_ten_and_one_and_merge_into_one_record() {
+        let mut state = CanvasState::new();
+        let id = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        state.selection = [id.clone()].into_iter().collect();
+        state.history.clear();
+        let start = state.doc.node(&id).expect("node").x;
+
+        for _ in 0..3 {
+            assert!(state.nudge_selection(10.0, 0.0));
+        }
+        assert!(state.history.pending_kind() == Some(EditKind::Nudge));
+        state.history_commit();
+        assert_eq!(state.history.undo_len(), 1, "three nudges are one record");
+        assert_eq!(state.doc.node(&id).expect("node").x, start + 30.0);
+        state.undo().expect("undo nudges");
+        assert_eq!(state.doc.node(&id).expect("node").x, start);
+
+        assert!(state.nudge_selection(1.0, 1.0));
+        state.history_commit();
+        assert_eq!(state.doc.node(&id).expect("node").x, start + 1.0);
+        assert_eq!(state.doc.node(&id).expect("node").y, -109.0);
+    }
+
+    #[test]
+    fn center_selection_puts_the_group_on_screen() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-4000.0, -4000.0));
+        let b = state.add_text_card_at(WorldPos::new(4000.0, 4000.0));
+        state.selection = [a, b].into_iter().collect();
+        assert!(state.center_selection());
+        let center = state.camera.center;
+        assert!((center.x).abs() < 1.0, "center={:?}", center);
+        assert!((center.y).abs() < 1.0);
+
+        state.selection.clear();
+        assert!(!state.center_selection());
     }
 }
