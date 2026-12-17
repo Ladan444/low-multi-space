@@ -1410,7 +1410,6 @@ impl CanvasState {
     }
 
     /// Apply a right-click command collected from a card.
-    /// Apply a right-click command collected from a card.
     fn apply_card_menu(&mut self, id: &NodeId, command: CardMenuCommand, ctx: &egui::Context) {
         match command {
             CardMenuCommand::Rename => {
@@ -1782,7 +1781,6 @@ impl CanvasState {
                 let world = self
                     .bg_menu_at
                     .unwrap_or_else(|| self.viewport_center_world());
-                let world = world;
                 if ui.button("Новая карточка").clicked() {
                     self.add_text_card_at(world);
                     ui.close();
@@ -3468,6 +3466,98 @@ mod tests {
             vec![vec![egui::Event::PointerMoved(pos2(120.0, 160.0))]],
         );
         assert_eq!(state.bg_menu_at, Some(expected));
+    }
+
+    #[test]
+    fn background_menu_creates_a_card_at_the_click_point() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let before = state.doc.nodes.len();
+        let click = pos2(300.0, 640.0);
+        let expected = state.camera.screen_to_world(click, screen);
+
+        // Right click, let the menu lay out, then click its first item.
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(click)],
+                secondary_press(click),
+                secondary_release(click),
+                vec![],
+            ],
+        );
+        // The menu is taller than the space below, so egui places it above
+        // the click; the first item sits near the top of the popup.
+        let item = click + vec2(50.0, -210.0);
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(item)],
+                press(item),
+                release(item),
+            ],
+        );
+
+        assert_eq!(
+            state.doc.nodes.len(),
+            before + 1,
+            "the menu must add a card"
+        );
+        let created = state.doc.nodes.last().expect("new card");
+        // The card is placed centred on the world point of the right click.
+        let dx = (created.x + created.width / 2.0) - expected.x;
+        let dy = (created.y + created.height / 2.0) - expected.y;
+        assert!(dx.abs() < 1.0 && dy.abs() < 1.0, "dx={dx} dy={dy}");
+    }
+
+    #[test]
+    fn edge_menu_delete_button_removes_the_link() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        state.connect_ports(&a, &b).expect("edge");
+        let edge = state.doc.edges[0].clone();
+        let points = state.edge_screen_points(&edge, screen).expect("points");
+        let middle = crate::links::cubic_at(points, 0.5);
+
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(middle)],
+                secondary_press(middle),
+                secondary_release(middle),
+                vec![],
+            ],
+        );
+        let menu = state.edge_menu.clone().expect("menu open");
+        // The delete button sits right under the label inside the popup.
+        let button = menu.anchor + vec2(40.0, 44.0);
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                vec![egui::Event::PointerMoved(button)],
+                press(button),
+                release(button),
+            ],
+        );
+
+        assert!(
+            state.doc.edges.is_empty(),
+            "the button must delete the link"
+        );
+        assert!(state.edge_menu.is_none());
     }
 
     #[test]
