@@ -220,6 +220,12 @@ pub struct CardOutcome {
     pub menu: Option<CardMenuCommand>,
     pub workflow_run: bool,
     pub workflow_stop: bool,
+    /// Node snapshot taken *before* the card edited the document, used as the
+    /// `before` of a text edit history record.
+    pub node_before: Option<CanvasNode>,
+    /// Runner command before the edit (the command lives in `extra`).
+    pub command_before: Option<String>,
+    pub resize_started: bool,
 }
 
 /// Render a single card and report interactions.
@@ -566,8 +572,10 @@ pub fn show_card(
         if node.is_trigger() {
             show_trigger(&mut child, runtime, palette, &mut outcome);
         } else if node.is_vault_write() {
+            let before = node.clone();
             if show_vault_write(&mut child, node, runtime, palette) {
                 outcome.changed_node_text = true;
+                outcome.node_before = Some(before);
             }
         } else if node.is_terminal() {
             show_terminal(
@@ -637,9 +645,18 @@ pub fn show_card(
                     }
                 }
                 NodeType::Text => {
-                    let text = node.text.get_or_insert_with(String::new);
-                    if text_editor(&mut child, text, false, body_rect) {
+                    let before = node.text.clone().unwrap_or_default();
+                    let changed = {
+                        let text = node.text.get_or_insert_with(String::new);
+                        text_editor(&mut child, text, false, body_rect)
+                    };
+                    if changed {
                         outcome.changed_node_text = true;
+                        if outcome.node_before.is_none() {
+                            let mut snapshot = node.clone();
+                            snapshot.text = Some(before);
+                            outcome.node_before = Some(snapshot);
+                        }
                     }
                 }
             }
@@ -677,6 +694,9 @@ pub fn show_card(
         );
         if resize_resp.hovered() || resize_resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+        }
+        if resize_resp.drag_started_by(egui::PointerButton::Primary) {
+            outcome.resize_started = true;
         }
         if resize_resp.dragged_by(egui::PointerButton::Primary) {
             outcome.resize_delta = resize_resp.drag_delta();
@@ -1216,6 +1236,7 @@ fn show_runner(
     ui.horizontal(|ui| {
         ui.label(RichText::new("$").monospace().color(palette.accent_runner));
         let width = (ui.available_width() - 64.0).max(60.0);
+        let before = runtime.runner.command.clone();
         let command = ui.add(
             TextEdit::singleline(&mut runtime.runner.command)
                 .font(TextStyle::Monospace)
@@ -1224,6 +1245,9 @@ fn show_runner(
         );
         if command.changed() {
             outcome.runner_command_changed = true;
+            if outcome.command_before.is_none() {
+                outcome.command_before = Some(before);
+            }
         }
         if runtime.runner.running {
             if ui.button("■").on_hover_text("Остановить").clicked() {

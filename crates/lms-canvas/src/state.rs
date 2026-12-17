@@ -17,6 +17,9 @@ use lms_types::{
 use crate::camera::Camera;
 use crate::card::{self, CardMenuCommand, CardRuntime};
 use crate::grid;
+use crate::history::{
+    self, Change, Direction, EditKind, History, HistoryReport, TEXT_MERGE_WINDOW,
+};
 use crate::links::{self, PortKind};
 use crate::lod::Lod;
 use crate::minimap;
@@ -136,6 +139,7 @@ pub struct CanvasState {
     card_drag: Option<CardDrag>,
     bg_menu_at: Option<WorldPos>,
     notice: Option<String>,
+    history: History,
 }
 
 /// In-progress link drag. `anchor` is the card the gesture started from and
@@ -165,8 +169,6 @@ struct EdgeMenu {
 #[derive(Debug, Clone)]
 struct CardDrag {
     ids: BTreeSet<NodeId>,
-    positions: Vec<(NodeId, f64, f64)>,
-    order: Vec<NodeId>,
 }
 
 /// Inline title editor opened from the card context menu.
@@ -212,6 +214,7 @@ impl CanvasState {
             card_drag: None,
             bg_menu_at: None,
             notice: None,
+            history: History::default(),
         }
     }
 
@@ -238,9 +241,207 @@ impl CanvasState {
         self.selected_edge = None;
         self.card_drag = None;
         self.bg_menu_at = None;
+        self.history.clear();
+    }
+
+    /// Whether an undo record can be applied.
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub fn undo_label(&self) -> Option<&'static str> {
+        self.history.undo_label()
+    }
+
+    pub fn redo_label(&self) -> Option<&'static str> {
+        self.history.redo_label()
+    }
+
+    /// Start a gesture. Consecutive gestures of the same kind and field merge.
+    pub fn history_begin(&mut self, kind: EditKind, label: &'static str, focus: Option<NodeId>) {
+        self.history
+            .begin(&self.doc, &self.selection, kind, label, focus);
+    }
+
+    /// Mark activity of the merged text/command gesture.
+    pub fn history_touch(&mut self) {
+        self.history.touch();
+    }
+
+    /// Commit the pending gesture into one undo record.
+    pub fn history_commit(&mut self) {
+        self.history.commit(&self.doc, &self.selection);
+    }
+
+    /// Abort the pending gesture (Escape during a drag).
+    pub fn history_cancel(&mut self) -> bool {
+        self.history.cancel(&mut self.doc)
+    }
+
+    /// Start/refresh the merged record of a text edit.
+    ///
+    /// `before` is the card payload from *before* this frame's keystroke, so
+    /// the first character is not lost from the record.
+    fn begin_text_history(&mut self, id: &NodeId, before: Option<CanvasNode>) {
+        if self.history.pending_matches(EditKind::Text, Some(id)) {
+            self.history_touch();
+            return;
+        }
+        self.history_commit();
+        let Some(before) = before else {
+            self.history_begin(EditKind::Text, "Текст", Some(id.clone()));
+            return;
+        };
+        let mut snapshot = self.doc.clone();
+        if let Some(slot) = snapshot.node_mut(id) {
+            *slot = before;
+        }
+        self.history.begin_with_snapshot(
+            snapshot,
+            &self.selection,
+            EditKind::Text,
+            "Текст",
+            Some(id.clone()),
+        );
+    }
+
+    /// Start/refresh the merged record of a runner command edit.
+    fn begin_command_history(&mut self, id: &NodeId, before: Option<String>) {
+        if self.history.pending_matches(EditKind::Command, Some(id)) {
+            self.history_touch();
+            return;
+        }
+        self.history_commit();
+        let Some(before) = before else {
+            self.history_begin(EditKind::Command, "Команда", Some(id.clone()));
+            return;
+        };
+        let mut snapshot = self.doc.clone();
+        if let Some(slot) = snapshot.node_mut(id) {
+            slot.set_lms_command(before);
+        }
+        self.history.begin_with_snapshot(
+            snapshot,
+            &self.selection,
+            EditKind::Command,
+            "Команда",
+            Some(id.clone()),
+        );
+    }
+
+    pub fn history_pending(&self) -> bool {
+        self.history.pending().is_some()
+    }
+
+    /// Run a mutation that must not appear in the undo history.
+    pub fn without_history<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.history.mute();
+        let result = f(self);
+        self.history.unmute();
+        result
+    }
+
+    /// Group several discrete edits into a single undo record.
+    pub fn start_transaction(&mut self, label: &'static str) {
+        self.history
+            .begin_transaction(&self.doc, &self.selection, label);
+    }
+
+    pub fn end_transaction(&mut self) {
+        self.history.end_transaction(&self.doc, &self.selection);
+    }
+
+    /// Apply one undo record and resynchronise the card runtime.
+    pub fn undo(&mut self) -> Option<HistoryReport> {
+        self.history_commit();
+        let entry = self.history.pop_undo()?;
+        let mut doc = std::mem::take(&mut self.doc);
+        history::apply(&mut doc, &entry.changes, Direction::Backward);
+        self.doc = doc;
+        let report = self.sync_history(&entry, Direction::Backward);
+        self.history.push_redo(entry.clone());
+        self.dirty = true;
+        Some(HistoryReport {
+            label: entry.label,
+            ..report
+        })
+    }
+
+    /// Apply one redo record.
+    pub fn redo(&mut self) -> Option<HistoryReport> {
+        self.history_commit();
+        let entry = self.history.pop_redo()?;
+        let mut doc = std::mem::take(&mut self.doc);
+        history::apply(&mut doc, &entry.changes, Direction::Forward);
+        self.doc = doc;
+        let report = self.sync_history(&entry, Direction::Forward);
+        self.history.push_undo(entry.clone());
+        self.dirty = true;
+        Some(HistoryReport {
+            label: entry.label,
+            ..report
+        })
+    }
+
+    /// Rebuild/stop card runtime after a history step and restore the selection.
+    fn sync_history(&mut self, entry: &history::Entry, direction: Direction) -> HistoryReport {
+        let mut report = HistoryReport::default();
+        for change in &entry.changes {
+            let (node, appears) = match (direction, change) {
+                (Direction::Backward, Change::NodeAdded(node)) => (node, false),
+                (Direction::Backward, Change::NodeRemoved(node)) => (node, true),
+                (Direction::Forward, Change::NodeAdded(node)) => (node, true),
+                (Direction::Forward, Change::NodeRemoved(node)) => (node, false),
+                _ => continue,
+            };
+            if appears {
+                if self.runtime.get(&node.id).is_none() {
+                    self.runtime
+                        .insert(node.id.clone(), CardRuntime::for_node(node));
+                }
+                if node.is_markdown() {
+                    if let Some(file) = node.file.clone() {
+                        report.notes.push(file);
+                    }
+                }
+                report.restored.push(node.id.clone());
+            } else {
+                if node.is_terminal() {
+                    self.requests.push(CanvasRequest::TerminalClose {
+                        id: node.id.clone(),
+                    });
+                } else if node.is_runner() {
+                    self.requests.push(CanvasRequest::RunnerStop {
+                        id: node.id.clone(),
+                    });
+                }
+                if self.terminal_focus.as_ref() == Some(&node.id) {
+                    self.terminal_focus = None;
+                }
+                self.runtime.remove(&node.id);
+                report.removed.push(node.id.clone());
+            }
+        }
+
+        // Restore the selection that belongs to this history state.
+        let target = match direction {
+            Direction::Backward => &entry.selection_before,
+            Direction::Forward => &entry.selection_after,
+        };
+        self.selection = target
+            .iter()
+            .filter(|id| self.doc.node(id).is_some())
+            .cloned()
+            .collect();
+        report
     }
 
     pub fn add_card(&mut self, node: CanvasNode, select: bool) -> NodeId {
+        self.history_begin(EditKind::Discrete, "Новая карточка", None);
         let id = node.id.clone();
         self.runtime
             .insert(id.clone(), CardRuntime::for_node(&node));
@@ -250,6 +451,7 @@ impl CanvasState {
             self.selection.insert(id.clone());
         }
         self.dirty = true;
+        self.history_commit();
         id
     }
 
@@ -474,7 +676,8 @@ impl CanvasState {
             .unwrap_or_else(|| WorldPos::new(-420.0, -260.0));
         let node =
             CanvasNode::new_scratchpad(NodeId::new_random(), anchor.x, anchor.y, 340.0, 320.0, "");
-        self.add_card(node, false)
+        // An implicit card is not a user action: keep it out of the history.
+        self.without_history(|state| state.add_card(node, false))
     }
 
     pub fn scratchpad_id(&self) -> Option<NodeId> {
@@ -525,6 +728,7 @@ impl CanvasState {
         if self.selection.is_empty() {
             return false;
         }
+        self.history_begin(EditKind::Discrete, "Удаление", None);
         let ids: Vec<NodeId> = self.selection.iter().cloned().collect();
         for id in &ids {
             if let Some(node) = self.doc.node(id) {
@@ -545,6 +749,7 @@ impl CanvasState {
         self.selection.clear();
         self.selected_edge = None;
         self.dirty = true;
+        self.history_commit();
         true
     }
 
@@ -561,6 +766,10 @@ impl CanvasState {
     /// Explicit card title (stored in the JSON Canvas `label` field).
     /// An empty value clears the override and restores the derived title.
     pub fn set_node_label(&mut self, id: &NodeId, label: &str) {
+        if self.doc.node(id).is_none() {
+            return;
+        }
+        self.history_begin(EditKind::Discrete, "Переименование", None);
         let Some(node) = self.doc.node_mut(id) else {
             return;
         };
@@ -571,6 +780,7 @@ impl CanvasState {
             Some(label.to_owned())
         };
         self.dirty = true;
+        self.history_commit();
     }
 
     /// Copy a node next to the original. The copy keeps the same payload
@@ -578,6 +788,7 @@ impl CanvasState {
     /// duplicated terminal or runner starts its own process.
     pub fn duplicate_node(&mut self, id: &NodeId) -> Option<NodeId> {
         let index = self.doc.nodes.iter().position(|node| node.id == *id)?;
+        self.history_begin(EditKind::Discrete, "Дублирование", None);
         let mut node = self.doc.nodes[index].clone();
         node.id = NodeId::new_random();
         node.x += 36.0;
@@ -589,6 +800,7 @@ impl CanvasState {
         self.selection.clear();
         self.selection.insert(new_id.clone());
         self.dirty = true;
+        self.history_commit();
         Some(new_id)
     }
 
@@ -597,8 +809,10 @@ impl CanvasState {
         if !self.doc.node(id).is_some_and(|node| node.is_terminal()) {
             return false;
         }
+        self.history_begin(EditKind::Discrete, "Удаление", None);
         self.close_terminal_node(id);
         self.dirty = true;
+        self.history_commit();
         true
     }
 
@@ -687,6 +901,7 @@ impl CanvasState {
         if let Some(reason) = self.link_rejection(from, to) {
             return Err(reason);
         }
+        self.history_begin(EditKind::Discrete, "Связь", None);
         let id = NodeId::new_random();
         let mut edge = CanvasEdge::new(id.clone(), from.clone(), to.clone());
         edge.from_side = Some(NodeSide::Right);
@@ -703,6 +918,7 @@ impl CanvasState {
         self.selected_edge = Some(id.clone());
         self.selection.clear();
         self.dirty = true;
+        self.history_commit();
         Ok(id)
     }
 
@@ -807,15 +1023,16 @@ impl CanvasState {
     }
 
     pub fn remove_edge(&mut self, id: &NodeId) -> bool {
-        let before = self.doc.edges.len();
-        self.doc.edges.retain(|edge| &edge.id != id);
-        if self.doc.edges.len() == before {
+        if !self.doc.edges.iter().any(|edge| &edge.id == id) {
             return false;
         }
+        self.history_begin(EditKind::Discrete, "Удаление связи", None);
+        self.doc.edges.retain(|edge| &edge.id != id);
         if self.selected_edge.as_ref() == Some(id) {
             self.selected_edge = None;
         }
         self.dirty = true;
+        self.history_commit();
         true
     }
 
@@ -1292,16 +1509,12 @@ impl CanvasState {
     /// The dragged set is selected and raised above the other cards in the
     /// document order, which is the paint order.
     fn begin_card_drag(&mut self, id: &NodeId) {
+        self.history_begin(EditKind::Drag, "Перемещение", None);
         if !self.selection.contains(id) {
             self.selection.clear();
             self.selection.insert(id.clone());
         }
         let ids = self.selection.clone();
-        let positions = ids
-            .iter()
-            .filter_map(|id| self.doc.node(id).map(|node| (id.clone(), node.x, node.y)))
-            .collect();
-        let order = self.doc.nodes.iter().map(|node| node.id.clone()).collect();
         let mut raised = Vec::new();
         let mut rest = Vec::new();
         for node in std::mem::take(&mut self.doc.nodes) {
@@ -1313,37 +1526,18 @@ impl CanvasState {
         }
         rest.extend(raised);
         self.doc.nodes = rest;
-        self.card_drag = Some(CardDrag {
-            ids,
-            positions,
-            order,
-        });
+        self.card_drag = Some(CardDrag { ids });
     }
 
     /// Undo the drag with Escape: positions and paint order come back.
     fn cancel_card_drag(&mut self) -> bool {
-        let Some(drag) = self.card_drag.take() else {
-            return false;
-        };
-        for (id, x, y) in drag.positions {
-            if let Some(node) = self.doc.node_mut(&id) {
-                node.x = x;
-                node.y = y;
-            }
+        let had_drag = self.card_drag.take().is_some();
+        if self.history.pending_matches(EditKind::Drag, None) {
+            // The pending snapshot has the original positions and paint order.
+            self.history_cancel();
+            return true;
         }
-        let mut by_id: HashMap<NodeId, CanvasNode> = std::mem::take(&mut self.doc.nodes)
-            .into_iter()
-            .map(|node| (node.id.clone(), node))
-            .collect();
-        let mut restored = Vec::with_capacity(drag.order.len());
-        for id in &drag.order {
-            if let Some(node) = by_id.remove(id) {
-                restored.push(node);
-            }
-        }
-        restored.extend(by_id.into_values());
-        self.doc.nodes = restored;
-        true
+        had_drag
     }
 
     /// Fixed-position link menu. It does not depend on the pointer staying
@@ -1894,6 +2088,10 @@ impl CanvasState {
         let mut changed_doc = false;
         let mut selection_action: Option<(NodeId, bool)> = None;
         let mut dragged: Option<(NodeId, Vec2)> = None;
+        let mut resize_start: Option<NodeId> = None;
+        let mut text_edit: Option<(NodeId, Option<CanvasNode>)> = None;
+        let mut command_edit: Option<(NodeId, Option<String>)> = None;
+        let mut preset_edit: Option<(NodeId, String)> = None;
         let mut resizes: Vec<(NodeId, f32, f32)> = Vec::new();
         let mut runner_command_update: Option<(NodeId, String)> = None;
         let mut restart_request: Option<NodeId> = None;
@@ -1980,7 +2178,9 @@ impl CanvasState {
                 if let Some(preset) = outcome.terminal_preset {
                     let cols = runtime.terminal.requested_cols;
                     let rows = runtime.terminal.requested_rows;
+                    let previous = self.doc.nodes[index].lms_command().unwrap_or("").to_owned();
                     self.doc.nodes[index].set_lms_command(preset.clone());
+                    preset_edit = Some((id.clone(), previous));
                     runtime.terminal.reset();
                     runtime.terminal.requested_cols = cols;
                     runtime.terminal.requested_rows = rows;
@@ -2043,6 +2243,9 @@ impl CanvasState {
                 }
                 if outcome.runner_command_changed {
                     runner_command_update = Some((id.clone(), runtime.runner.command.clone()));
+                    if outcome.command_before.is_some() && command_edit.is_none() {
+                        command_edit = Some((id.clone(), outcome.command_before.clone()));
+                    }
                 }
                 if outcome.workflow_run {
                     self.requests.push(CanvasRequest::WorkflowRun {
@@ -2059,6 +2262,9 @@ impl CanvasState {
             if outcome.drag_delta != Vec2::ZERO || outcome.drag_started {
                 dragged = Some((id.clone(), outcome.drag_delta));
             }
+            if outcome.resize_started {
+                resize_start = Some(id.clone());
+            }
             if outcome.resize_delta != Vec2::ZERO {
                 resizes.push((
                     id.clone(),
@@ -2069,6 +2275,9 @@ impl CanvasState {
             }
             if outcome.changed_node_text {
                 changed_doc = true;
+                if text_edit.is_none() {
+                    text_edit = Some((id.clone(), outcome.node_before.clone()));
+                }
             }
             if outcome.clicked {
                 selection_action = Some((id.clone(), shift));
@@ -2086,6 +2295,9 @@ impl CanvasState {
             }
         }
 
+        if let Some(id) = resize_start {
+            self.history_begin(EditKind::Resize, "Изменение размера", Some(id));
+        }
         for (id, dw, dh) in resizes {
             if let Some(node) = self.doc.node_mut(&id) {
                 node.width = (node.width + f64::from(dw)).max(MIN_NODE_WIDTH);
@@ -2097,8 +2309,8 @@ impl CanvasState {
         }
 
         // Card dragging: the dragged card (and the rest of the selection) is
-        // raised on the first frame and moves as one group. `dirty` is set once
-        // on release; Escape restores positions and paint order.
+        // raised on the first frame and moves as one group. The whole gesture is
+        // one history record; Escape restores positions and paint order.
         if let Some((id, delta)) = dragged {
             if self.card_drag.is_none() {
                 self.begin_card_drag(&id);
@@ -2121,6 +2333,10 @@ impl CanvasState {
         if self.card_drag.is_some() && !primary_down {
             self.card_drag = None;
             self.dirty = true;
+            self.history_commit();
+        }
+        if self.history.pending_kind() == Some(EditKind::Resize) && !primary_down {
+            self.history_commit();
         }
 
         if let Some(id) = restart_request {
@@ -2134,6 +2350,27 @@ impl CanvasState {
                 node.set_lms_command(command);
             }
             changed_doc = true;
+            if let Some((_, before)) = command_edit.take() {
+                self.begin_command_history(&id, before);
+            }
+        }
+        if let Some((id, before)) = text_edit {
+            self.begin_text_history(&id, before);
+        }
+        if let Some((id, before)) = preset_edit {
+            self.history_commit();
+            let mut snapshot = self.doc.clone();
+            if let Some(slot) = snapshot.node_mut(&id) {
+                slot.set_lms_command(before);
+            }
+            self.history.begin_with_snapshot(
+                snapshot,
+                &self.selection,
+                EditKind::Discrete,
+                "Пресет терминала",
+                Some(id),
+            );
+            self.history_commit();
         }
         if changed_doc {
             self.dirty = true;
@@ -2221,6 +2458,20 @@ impl CanvasState {
 
         if self.camera.is_animating() {
             ctx.request_repaint();
+        }
+
+        // Text and command edits merge into one record until the field loses
+        // focus or the user pauses for the merge window.
+        if matches!(
+            self.history.pending_kind(),
+            Some(EditKind::Text | EditKind::Command)
+        ) {
+            let focused = ctx.memory(|memory| memory.focused().is_some());
+            if !focused || self.history.pending_idle() >= TEXT_MERGE_WINDOW {
+                self.history_commit();
+            } else {
+                ctx.request_repaint_after(TEXT_MERGE_WINDOW - self.history.pending_idle());
+            }
         }
 
         self.rename_dialog(&ctx);
@@ -3610,5 +3861,370 @@ mod tests {
         assert_eq!(dirty[0].0, "План_MVP.md");
         state.clear_notes_dirty(&["План_MVP.md".to_owned()]);
         assert!(state.dirty_notes().is_empty());
+    }
+
+    #[test]
+    fn history_round_trips_discrete_edits() {
+        let mut state = CanvasState::new();
+        let mut doc = CanvasFile::new_empty();
+        let a = NodeId::new("a").expect("id");
+        let b = NodeId::new("b").expect("id");
+        doc.nodes
+            .push(CanvasNode::new_text(a.clone(), 0.0, 0.0, 300.0, 200.0, "a"));
+        doc.nodes.push(CanvasNode::new_text(
+            b.clone(),
+            400.0,
+            0.0,
+            300.0,
+            200.0,
+            "b",
+        ));
+        state.set_doc(doc);
+        let original = state.doc.clone();
+
+        let c = state.add_text_card_at(WorldPos::new(800.0, 0.0));
+        state.set_node_label(&a, "renamed");
+        state.duplicate_node(&b).expect("duplicate");
+        let edge = state.connect_ports(&a, &b).expect("edge");
+        state.remove_edge(&edge);
+        state.delete_node(&c);
+        let edited = state.doc.clone();
+        assert_ne!(original, edited);
+
+        while state.undo().is_some() {}
+        assert_eq!(
+            state.doc, original,
+            "undo must restore the original document"
+        );
+
+        while state.redo().is_some() {}
+        assert_eq!(state.doc, edited, "redo must restore the edited document");
+    }
+
+    #[test]
+    fn fifty_edits_undo_and_redo_to_both_ends() {
+        let mut state = CanvasState::new();
+        let id = state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        state.history.clear();
+        let original = state.doc.clone();
+        for index in 0..50 {
+            state.set_node_label(&id, &format!("шаг {index}"));
+        }
+        let edited = state.doc.clone();
+
+        while state.undo().is_some() {}
+        assert_eq!(state.doc, original);
+        while state.redo().is_some() {}
+        assert_eq!(state.doc, edited);
+    }
+
+    #[test]
+    fn drag_is_one_record_and_escape_restores_it() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        state.clear_selection();
+        state.history.clear();
+        let original = state.doc.clone();
+        // Warm-up frame: egui hit-tests against the previous pass's widgets.
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                press(pos2(200.0, 305.0)),
+                vec![egui::Event::PointerMoved(pos2(230.0, 325.0))],
+                vec![egui::Event::PointerMoved(pos2(260.0, 345.0))],
+                release(pos2(260.0, 345.0)),
+            ],
+        );
+        assert_eq!(state.history.undo_len(), 1, "the whole drag is one record");
+        let moved = state.doc.clone();
+        assert_ne!(moved, original);
+        assert!(state.undo().is_some());
+        assert_eq!(state.doc, original);
+        assert!(state.redo().is_some());
+        assert_eq!(state.doc, moved);
+
+        // Escape during the drag restores positions and paint order without
+        // leaving a record.
+        state.history.clear();
+        let before_escape = state.doc.clone();
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                press(pos2(260.0, 345.0)),
+                vec![egui::Event::PointerMoved(pos2(300.0, 365.0))],
+                vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                release(pos2(300.0, 365.0)),
+            ],
+        );
+        assert_eq!(state.doc, before_escape, "Escape cancels the drag");
+        assert!(!state.can_undo(), "a cancelled drag leaves no record");
+        assert!(state.doc.nodes.last().is_some_and(|node| node.id == a));
+        assert!(state.doc.node(&b).is_some());
+    }
+
+    #[test]
+    fn undo_then_a_new_edit_drops_the_redo_stack() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        state.undo().expect("undo");
+        assert!(state.can_redo());
+        state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        assert!(!state.can_redo());
+        assert!(state.doc.node(&a).is_none());
+    }
+
+    #[test]
+    fn history_keeps_two_hundred_records() {
+        use crate::history::MAX_ENTRIES;
+
+        let mut state = CanvasState::new();
+        state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        let after_first = state.doc.clone();
+        for index in 1..=MAX_ENTRIES {
+            state.add_text_card_at(WorldPos::new(index as f64 * 400.0, 0.0));
+        }
+        assert_eq!(state.history.undo_len(), MAX_ENTRIES);
+        while state.undo().is_some() {}
+        assert_eq!(state.doc, after_first, "the oldest record is dropped");
+    }
+
+    #[test]
+    fn set_doc_clears_the_history() {
+        let mut state = CanvasState::new();
+        state.add_text_card_at(WorldPos::new(0.0, 0.0));
+        assert!(state.can_undo());
+        state.set_doc(CanvasFile::new_empty());
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+    }
+
+    #[test]
+    fn undoing_terminal_addition_stops_the_process() {
+        let mut state = CanvasState::new();
+        let terminal = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        state.take_requests();
+        let report = state.undo().expect("undo");
+        assert!(report.removed.contains(&terminal));
+        assert!(state.doc.node(&terminal).is_none());
+        assert!(!state.runtime.contains_key(&terminal));
+        assert!(
+            state
+                .take_requests()
+                .iter()
+                .any(|request| matches!(request, CanvasRequest::TerminalClose { .. }))
+        );
+        assert!(state.redo().is_some());
+        assert!(state.doc.node(&terminal).is_some());
+    }
+
+    #[test]
+    fn undoing_terminal_deletion_restores_the_card_and_spawns_it() {
+        let mut state = CanvasState::new();
+        let terminal = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        state.camera.set_zoom_immediate(1.2);
+        state.take_requests();
+        assert!(state.delete_node(&terminal));
+        let removal = state.take_requests();
+        assert!(
+            removal
+                .iter()
+                .any(|request| matches!(request, CanvasRequest::TerminalClose { .. }))
+        );
+
+        let report = state.undo().expect("undo");
+        assert!(report.restored.contains(&terminal));
+        assert!(state.doc.node(&terminal).is_some());
+        assert!(state.runtime.contains_key(&terminal));
+
+        let mut requests = Vec::new();
+        egui::__run_test_ui(|ui| {
+            let _ = state.ui(ui);
+            requests = state.take_requests();
+        });
+        assert!(
+            requests
+                .iter()
+                .any(|request| matches!(request, CanvasRequest::TerminalSpawn { .. })),
+            "the restored terminal must spawn on the next frame"
+        );
+    }
+
+    #[test]
+    fn undoing_markdown_deletion_reports_the_note() {
+        let mut state = CanvasState::new();
+        let note = state.add_markdown_card("Заметка.md", WorldPos::new(0.0, 0.0));
+        assert!(state.delete_node(&note));
+        let report = state.undo().expect("undo");
+        assert!(report.restored.contains(&note));
+        assert_eq!(report.notes, vec!["Заметка.md".to_owned()]);
+    }
+
+    #[test]
+    fn implicit_and_workflow_cards_stay_out_of_the_history() {
+        let mut state = CanvasState::new();
+        state.ensure_scratchpad();
+        assert!(
+            !state.can_undo(),
+            "the implicit scratchpad is not a gesture"
+        );
+
+        let before = state.doc.nodes.len();
+        state.without_history(|state| {
+            state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        });
+        assert_eq!(state.doc.nodes.len(), before + 1);
+        assert!(!state.can_undo(), "workflow output is muted");
+    }
+
+    #[test]
+    fn edge_order_is_restored_exactly() {
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-600.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(-200.0, 0.0));
+        let c = state.add_text_card_at(WorldPos::new(200.0, 0.0));
+        let d = state.add_text_card_at(WorldPos::new(600.0, 0.0));
+        state.history.clear();
+        let original = state.doc.clone();
+
+        let first = state.connect_ports(&a, &b).expect("edge");
+        let second = state.connect_ports(&b, &c).expect("edge");
+        state.connect_ports(&a, &d).expect("edge");
+        state.remove_edge(&second);
+        state.connect_ports(&d, &b).expect("edge");
+        let edited = state.doc.clone();
+
+        while state.undo().is_some() {}
+        assert_eq!(state.doc, original);
+        while state.redo().is_some() {}
+        assert_eq!(state.doc, edited);
+        assert_eq!(state.doc.edges[0].id, first);
+    }
+
+    #[test]
+    fn link_and_move_are_separate_records() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let a = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        let b = state.add_text_card_at(WorldPos::new(400.0, 0.0));
+        state.history.clear();
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+
+        state.connect_ports(&a, &b).expect("edge");
+        let nodes_before = state
+            .doc
+            .nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .collect::<Vec<_>>();
+        run_frames(
+            &ctx,
+            &mut state,
+            screen,
+            vec![
+                press(pos2(200.0, 305.0)),
+                vec![egui::Event::PointerMoved(pos2(260.0, 345.0))],
+                release(pos2(260.0, 345.0)),
+            ],
+        );
+        assert_eq!(state.history.undo_len(), 2);
+
+        state.undo().expect("undo move");
+        assert_eq!(state.doc.edges.len(), 1, "the link survives the move undo");
+        assert_eq!(
+            state
+                .doc
+                .nodes
+                .iter()
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>(),
+            nodes_before
+        );
+        state.undo().expect("undo link");
+        assert!(state.doc.edges.is_empty());
+    }
+
+    #[test]
+    fn typing_merges_into_one_record_and_a_pause_splits_it() {
+        fn frame(
+            ctx: &egui::Context,
+            state: &mut CanvasState,
+            screen: Rect,
+            keeper: &mut String,
+            events: Vec<egui::Event>,
+        ) {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            raw.events = events;
+            let mut output = ctx.run_ui(raw, |ui| {
+                let _ = state.ui(ui);
+                // A focused field keeps the merge window alive for the test.
+                ui.add(egui::TextEdit::singleline(keeper)).request_focus();
+            });
+            output.textures_delta.clear();
+        }
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let id = state.add_text_card_at(WorldPos::new(-400.0, 0.0));
+        state.history.clear();
+        let original = state.doc.clone();
+        let mut keeper = String::new();
+        frame(&ctx, &mut state, screen, &mut keeper, Vec::new());
+        assert!(ctx.memory(|memory| memory.focused().is_some()));
+
+        state.history_begin(EditKind::Text, "Текст", Some(id.clone()));
+        for ch in "abcdefghijklmnopqrst".chars() {
+            if let Some(node) = state.doc.node_mut(&id) {
+                node.text.get_or_insert_with(String::new).push(ch);
+            }
+            state.history_touch();
+            frame(&ctx, &mut state, screen, &mut keeper, Vec::new());
+        }
+        assert_eq!(state.history.undo_len(), 0, "typing stays pending");
+
+        // More than one second without typing commits the chunk.
+        state.history.age_pending(Duration::from_millis(1_100));
+        frame(&ctx, &mut state, screen, &mut keeper, Vec::new());
+        assert_eq!(state.history.undo_len(), 1);
+        assert_eq!(
+            state.doc.node(&id).and_then(|node| node.text.clone()),
+            Some("abcdefghijklmnopqrst".to_owned())
+        );
+
+        state.history_begin(EditKind::Text, "Текст", Some(id.clone()));
+        if let Some(node) = state.doc.node_mut(&id) {
+            node.text.get_or_insert_with(String::new).push('!');
+        }
+        state.history_touch();
+        frame(&ctx, &mut state, screen, &mut keeper, Vec::new());
+        assert_eq!(state.history.undo_len(), 1, "a new chunk is still pending");
+
+        state.undo().expect("undo the second chunk");
+        assert_eq!(
+            state.doc.node(&id).and_then(|node| node.text.clone()),
+            Some("abcdefghijklmnopqrst".to_owned())
+        );
+        state.undo().expect("undo the first chunk");
+        assert_eq!(state.doc, original);
+        assert!(state.can_redo());
     }
 }

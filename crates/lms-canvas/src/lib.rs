@@ -7,6 +7,7 @@
 mod camera;
 mod card;
 mod grid;
+mod history;
 mod links;
 mod lod;
 pub mod minimap;
@@ -19,6 +20,7 @@ pub use card::{
     TerminalView, WorkflowView,
 };
 pub use grid::{GridSpec, dot_budget, grid_for_zoom};
+pub use history::{Change, Direction, EditKind, History, HistoryReport};
 pub use links::{PortKind, curve_points, distance_to_curve, port_pos};
 pub use lod::{LOD_ONE_ZOOM, LOD_TWO_ZOOM, Lod};
 pub use minimap::{map_to_world, padded_world, world_to_map};

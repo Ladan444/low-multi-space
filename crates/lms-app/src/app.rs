@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::text::LayoutJob;
 use egui::{
@@ -12,7 +12,9 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, Ui, Vec2, WidgetText,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use lms_canvas::{CanvasRequest, CanvasState, CardWorkflowState, Palette, ThemeId, minimap};
+use lms_canvas::{
+    CanvasRequest, CanvasState, CardWorkflowState, HistoryReport, Palette, ThemeId, minimap,
+};
 use lms_pty::{RgbColor, TerminalPalette, TerminalSpec};
 use lms_types::{CanvasFile, CanvasNode, NodeId, WorldPos, WorldRect};
 use lms_vault::{IndexEntry, SearchHit, Vault, VaultWatcher, WatcherSignal};
@@ -43,6 +45,8 @@ pub struct LmsApp {
     last_saved_at: Option<Instant>,
     error: Option<String>,
     status: String,
+    /// Transient undo/redo confirmation shown for two seconds.
+    history_notice: Option<(String, Instant)>,
 
     watcher: Option<VaultWatcher>,
     watcher_boot: Option<crossbeam_channel::Receiver<Result<VaultWatcher, String>>>,
@@ -222,10 +226,12 @@ enum SpotlightCommand {
     VaultTree,
     RefreshIndex,
     SaveAll,
+    Undo,
+    Redo,
 }
 
 impl SpotlightCommand {
-    const ALL: [(Self, &'static str, &'static str); 8] = [
+    const ALL: [(Self, &'static str, &'static str); 10] = [
         (
             Self::NewCard,
             "Новая карточка",
@@ -265,6 +271,16 @@ impl SpotlightCommand {
             Self::SaveAll,
             "Сохранить всё",
             "workspace.canvas, заметки и блокнот (Ctrl+S)",
+        ),
+        (
+            Self::Undo,
+            "Отменить",
+            "Шаг назад по истории холста (Ctrl+Z)",
+        ),
+        (
+            Self::Redo,
+            "Повторить",
+            "Шаг вперёд по истории холста (Ctrl+Shift+Z / Ctrl+Y)",
         ),
     ];
 }
@@ -395,6 +411,7 @@ impl LmsApp {
             last_saved_at: None,
             error,
             status: "Инициализация…".to_owned(),
+            history_notice: None,
             watcher: None,
             watcher_boot: None,
             index_entries: Vec::new(),
@@ -567,8 +584,10 @@ impl LmsApp {
                         node.is_markdown() && node.file.as_deref() == Some(rel_path.as_str())
                     });
                     if !exists {
-                        self.state
-                            .add_markdown_card(rel_path.clone(), WorldPos::new(x, y));
+                        // Workflow output is not a user gesture: keep it out of the history.
+                        self.state.without_history(|state| {
+                            state.add_markdown_card(rel_path.clone(), WorldPos::new(x, y));
+                        });
                         self.doc_dirty_since = Some(Instant::now());
                     }
                     self.status = format!("Workflow: карточка {rel_path}");
@@ -808,6 +827,20 @@ impl LmsApp {
                 self.spotlight.activate = true;
             }
             return;
+        }
+
+        // Undo/redo. A focused text field (or the PTY) owns these keys, so the
+        // shell only takes them when egui does not want keyboard input.
+        if !ctx.egui_wants_keyboard_input() && !self.state.terminal_focused() {
+            let redo = ctx
+                .input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
+                || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y));
+            let undo = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
+            if redo {
+                self.redo();
+            } else if undo {
+                self.undo();
+            }
         }
 
         if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::S)) {
@@ -1118,6 +1151,8 @@ impl LmsApp {
             }
             SpotlightCommand::RefreshIndex => self.request_index_refresh(),
             SpotlightCommand::SaveAll => self.save_all(),
+            SpotlightCommand::Undo => self.undo(),
+            SpotlightCommand::Redo => self.redo(),
         }
     }
 
@@ -1226,6 +1261,36 @@ impl LmsApp {
         self.send_scratchpad();
     }
 
+    fn undo(&mut self) {
+        let Some(report) = self.state.undo() else {
+            return;
+        };
+        self.finish_history("Отменено", report);
+    }
+
+    fn redo(&mut self) {
+        let Some(report) = self.state.redo() else {
+            return;
+        };
+        self.finish_history("Повторено", report);
+    }
+
+    /// Show the history confirmation and reload notes of restored cards.
+    fn finish_history(&mut self, prefix: &str, report: HistoryReport) {
+        let message = format!("{prefix}: {}", report.label);
+        self.status = message.clone();
+        self.history_notice = Some((message, Instant::now()));
+        if !report.notes.is_empty() {
+            if let Some(root) = self.vault_root.clone() {
+                self.core.send(CoreRequest::ReadNotes {
+                    root,
+                    rels: report.notes,
+                });
+            }
+        }
+        self.doc_dirty_since = Some(Instant::now());
+    }
+
     fn maybe_autorun_workflow(&mut self) {
         if !self.workspace_loaded {
             return;
@@ -1323,6 +1388,8 @@ impl LmsApp {
                 }
                 CanvasRequest::InsertDemoWorkflow { at } => {
                     let demo = lms_workflow::demo::demo_workflow(at);
+                    // The whole insertion (cards + links) is one undo record.
+                    self.state.start_transaction("Демо-воркфлоу");
                     for node in &demo.nodes {
                         self.state.add_card(node.clone(), false);
                     }
@@ -1331,6 +1398,7 @@ impl LmsApp {
                             self.status = format!("Демо-воркфлоу: {reason}");
                         }
                     }
+                    self.state.end_transaction();
                     self.status = "Демо-воркфлоу добавлен".to_owned();
                 }
             }
@@ -1537,6 +1605,22 @@ impl LmsApp {
                     self.scratchpad_open = !self.scratchpad_open;
                     self.state.ensure_scratchpad();
                 }
+                if let Some(label) = self.state.undo_label() {
+                    if bar_button(ui, "Отменить", &palette, false)
+                        .on_hover_text(format!("Отменить: {label} · Ctrl+Z"))
+                        .clicked()
+                    {
+                        self.undo();
+                    }
+                }
+                if let Some(label) = self.state.redo_label() {
+                    if bar_button(ui, "Повторить", &palette, false)
+                        .on_hover_text(format!("Повторить: {label} · Ctrl+Shift+Z / Ctrl+Y"))
+                        .clicked()
+                    {
+                        self.redo();
+                    }
+                }
 
                 let mut theme = self.theme;
                 egui::ComboBox::from_id_salt("lms-theme")
@@ -1645,9 +1729,23 @@ impl LmsApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let palette = self.state.palette;
+        const NOTICE_TTL: Duration = Duration::from_secs(2);
+        if let Some((_, at)) = &self.history_notice {
+            let elapsed = at.elapsed();
+            if elapsed < NOTICE_TTL {
+                ui.ctx().request_repaint_after(NOTICE_TTL - elapsed);
+            }
+        }
         ui.horizontal(|ui| {
+            let notice = self
+                .history_notice
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < NOTICE_TTL)
+                .map(|(text, _)| text.clone());
             let (label, color) = if let Some(error) = &self.error {
                 (format!("Ошибка: {error}"), palette.danger)
+            } else if let Some(notice) = notice {
+                (notice, palette.text_weak)
             } else if self.saving {
                 ("Сохранение…".to_owned(), palette.text_weak)
             } else if self.state.dirty {
@@ -2848,6 +2946,7 @@ mod tests {
             last_saved_at: None,
             error: None,
             status: String::new(),
+            history_notice: None,
             watcher: None,
             watcher_boot: None,
             index_entries: entries,
