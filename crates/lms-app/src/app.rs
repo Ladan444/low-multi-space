@@ -13,7 +13,7 @@ use egui::{
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use lms_canvas::{
-    CanvasRequest, CanvasState, CardWorkflowState, HistoryReport, Palette, ThemeId, minimap,
+    CanvasRequest, CanvasState, CardWorkflowState, HistoryReport, Lod, Palette, ThemeId, minimap,
 };
 use lms_pty::{RgbColor, TerminalPalette, TerminalSpec};
 use lms_types::{CanvasFile, CanvasNode, NodeId, WorldPos, WorldRect};
@@ -828,6 +828,10 @@ impl LmsApp {
         if !self.workspace_loaded {
             return;
         }
+        // Ctrl+S saves here, before the canvas or the PTY can turn it into XOFF.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+            self.save_all();
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
             self.perf.show = !self.perf.show;
         }
@@ -861,7 +865,11 @@ impl LmsApp {
             return;
         }
 
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+        // F1 belongs to the shell when a terminal or text field owns the keys.
+        if !ctx.egui_wants_keyboard_input()
+            && !self.state.terminal_focused()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1))
+        {
             self.cheatsheet_open = !self.cheatsheet_open;
         }
         if self.cheatsheet_open {
@@ -904,12 +912,6 @@ impl LmsApp {
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash));
         if slash {
             self.open_spotlight();
-        }
-    }
-
-    fn take_save_shortcut(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.save_all();
         }
     }
 
@@ -1919,8 +1921,20 @@ impl LmsApp {
                 .as_ref()
                 .filter(|(_, at)| at.elapsed() < NOTICE_TTL)
                 .map(|(text, _)| text.clone());
+            let terminal_label = if self.state.terminal_focused() {
+                let suffix = if self.state.stats.lod == Lod::Two {
+                    ""
+                } else {
+                    " · ввод идёт в оболочку"
+                };
+                Some(format!("Терминал в фокусе · Ctrl+Esc — отпустить{suffix}"))
+            } else {
+                None
+            };
             let (label, color) = if let Some(error) = &self.error {
                 (format!("Ошибка: {error}"), palette.danger)
+            } else if let Some(label) = terminal_label {
+                (label, palette.accent_terminal)
             } else if let Some(notice) = notice {
                 (notice, palette.text_weak)
             } else if self.saving {
@@ -2685,7 +2699,6 @@ impl eframe::App for LmsApp {
         self.maybe_autorun_workflow();
 
         self.dispatch_canvas_requests();
-        self.take_save_shortcut(&ctx);
         self.tick_spotlight_search(&ctx);
         self.show_spotlight(&ctx);
         self.show_cheatsheet(&ctx);
@@ -3641,6 +3654,46 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_s_saves_with_a_focused_terminal() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.spotlight.open = false;
+        let dir = tempfile::tempdir().expect("tempdir");
+        app.vault_root = Some(dir.path().to_path_buf());
+        let terminal = NodeId::new("terminal-test").expect("id");
+        app.state.focus_terminal(&terminal);
+        app.state.selection.clear();
+        app.state.selection.insert(terminal);
+        app.saving = false;
+        app.state.take_requests();
+
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            events: vec![key_event(Key::S, Some(Key::S), Modifiers::COMMAND)],
+            ..Default::default()
+        };
+        raw.events
+            .insert(0, egui::Event::ModifiersChanged(Modifiers::COMMAND));
+        let mut output = ctx.run_ui(raw, |ui| {
+            app.handle_shortcuts(&ctx);
+            let _ = app.state.ui(ui);
+        });
+        output.textures_delta.clear();
+
+        assert!(app.saving, "Ctrl+S must reach save_all");
+        assert!(
+            !app.state
+                .take_requests()
+                .iter()
+                .any(|request| matches!(request, CanvasRequest::TerminalInput { .. })),
+            "Ctrl+S must not reach the shell as XOFF"
+        );
+    }
+
+    #[test]
     fn clipboard_shortcuts_yield_to_a_focused_text_field() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
@@ -3709,6 +3762,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
         app.spotlight.open = false;
+        let dir = tempfile::tempdir().expect("tempdir");
+        app.vault_root = Some(dir.path().to_path_buf());
         let terminal = NodeId::new("terminal-test").expect("id");
         app.state.focus_terminal(&terminal);
         app.state.selection.clear();

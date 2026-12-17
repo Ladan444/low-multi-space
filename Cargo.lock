@@ -2002,6 +2002,8 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "crossbeam-channel",
+ "libc",
+ "polling",
  "thiserror 2.0.21",
  "tokio",
  "windows-sys 0.59.0",

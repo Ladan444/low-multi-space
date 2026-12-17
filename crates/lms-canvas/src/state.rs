@@ -27,6 +27,8 @@ use crate::minimap;
 use crate::palette::Palette;
 
 const HEADER_WORLD: f32 = 30.0;
+/// One `TerminalResize` is sent 300 ms after the last grid change.
+const TERMINAL_RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
 const AUTOSAVE_HINT: &str = "Зажмите колесо — панорама · ЛКМ по пустому — рамка · Колесо — зум к курсору · 2×ЛКМ — карточка · Alt+S — блокнот";
 
 /// Requests produced by terminal/runner cards; consumed by the app core.
@@ -392,6 +394,32 @@ impl CanvasState {
         self.history.end_transaction(&self.doc, &self.selection);
     }
 
+    /// Send the debounced terminal grid after the card stopped resizing.
+    fn flush_terminal_resizes(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut requests = Vec::new();
+        for (id, runtime) in self.runtime.iter_mut() {
+            let Some(due) = runtime.terminal.resize_due else {
+                continue;
+            };
+            if now >= due {
+                let target = (runtime.terminal.target_cols, runtime.terminal.target_rows);
+                if runtime.terminal.grid_sent != Some(target) {
+                    runtime.terminal.grid_sent = Some(target);
+                    requests.push(CanvasRequest::TerminalResize {
+                        id: id.clone(),
+                        cols: target.0,
+                        rows: target.1,
+                    });
+                }
+                runtime.terminal.resize_due = None;
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+        self.requests.extend(requests);
+    }
+
     /// Apply one undo record and resynchronise the card runtime.
     pub fn undo(&mut self) -> Option<HistoryReport> {
         self.history_commit();
@@ -607,6 +635,7 @@ impl CanvasState {
     pub fn set_terminal_exited(&mut self, id: &NodeId, code: Option<u32>) {
         if let Some(runtime) = self.runtime.get_mut(id) {
             runtime.terminal.exited = Some(code);
+            runtime.terminal.resize_due = None;
         }
         if self.terminal_focus.as_ref() == Some(id) {
             self.terminal_focus = None;
@@ -1081,6 +1110,9 @@ impl CanvasState {
         runtime.terminal.reset();
         runtime.terminal.requested_cols = cols;
         runtime.terminal.requested_rows = rows;
+        runtime.terminal.target_cols = cols;
+        runtime.terminal.target_rows = rows;
+        runtime.terminal.grid_sent = Some((cols, rows));
         runtime.terminal.spawn_requested = true;
         self.requests.push(CanvasRequest::TerminalSpawn {
             id: id.clone(),
@@ -2381,26 +2413,20 @@ impl CanvasState {
                     continue;
                 };
                 if let Some((cols, rows)) = outcome.terminal_grid {
-                    if runtime.terminal.requested_cols != cols
-                        || runtime.terminal.requested_rows != rows
+                    if runtime.terminal.target_cols != cols || runtime.terminal.target_rows != rows
                     {
+                        runtime.terminal.target_cols = cols;
+                        runtime.terminal.target_rows = rows;
                         runtime.terminal.requested_cols = cols;
                         runtime.terminal.requested_rows = rows;
+                        let target = (cols, rows);
                         if runtime.terminal.spawn_requested
-                            && runtime
-                                .terminal
-                                .last_resize
-                                .is_none_or(|resize| resize.elapsed().as_millis() >= 150)
+                            && runtime.terminal.grid_sent != Some(target)
                         {
-                            runtime.terminal.last_resize = Some(std::time::Instant::now());
-                            self.requests.push(CanvasRequest::TerminalResize {
-                                id: id.clone(),
-                                cols,
-                                rows,
-                            });
-                        } else if runtime.terminal.spawn_requested {
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_millis(160));
+                            runtime.terminal.resize_due =
+                                Some(Instant::now() + TERMINAL_RESIZE_DEBOUNCE);
+                        } else if runtime.terminal.grid_sent == Some(target) {
+                            runtime.terminal.resize_due = None;
                         }
                     }
                 }
@@ -2421,6 +2447,9 @@ impl CanvasState {
                     runtime.terminal.reset();
                     runtime.terminal.requested_cols = cols;
                     runtime.terminal.requested_rows = rows;
+                    runtime.terminal.target_cols = cols;
+                    runtime.terminal.target_rows = rows;
+                    runtime.terminal.grid_sent = Some((cols, rows));
                     runtime.terminal.spawn_requested = true;
                     self.requests.push(CanvasRequest::TerminalSpawn {
                         id: id.clone(),
@@ -2450,17 +2479,20 @@ impl CanvasState {
                     });
                 }
                 if is_terminal
-                    && lod != Lod::Zero
                     && !runtime.terminal.spawn_requested
                     && runtime.terminal.error.is_none()
                     && runtime.terminal.exited.is_none()
                 {
                     runtime.terminal.spawn_requested = true;
+                    let cols = runtime.terminal.requested_cols;
+                    let rows = runtime.terminal.requested_rows;
+                    runtime.terminal.grid_sent = Some((cols, rows));
+                    runtime.terminal.resize_due = None;
                     self.requests.push(CanvasRequest::TerminalSpawn {
                         id: id.clone(),
                         command,
-                        cols: runtime.terminal.requested_cols,
-                        rows: runtime.terminal.requested_rows,
+                        cols,
+                        rows,
                     });
                 }
                 if outcome.runner_run {
@@ -2531,6 +2563,8 @@ impl CanvasState {
                 markdown_ms += card_ms;
             }
         }
+
+        self.flush_terminal_resizes(&ctx);
 
         if let Some(id) = resize_start {
             self.history_begin(EditKind::Resize, "Изменение размера", Some(id));
@@ -2613,10 +2647,10 @@ impl CanvasState {
             self.dirty = true;
         }
 
-        // Terminal keyboard input is captured only while the card is focused
-        // and fully interactive.
+        // Terminal keyboard input is captured while the card is focused, at any
+        // LOD; zooming out must not drop the shell focus.
         if let Some(focus) = self.terminal_focus.clone() {
-            if lod != Lod::Two || self.doc.node(&focus).is_none() {
+            if self.doc.node(&focus).is_none() {
                 self.terminal_focus = None;
             } else {
                 let bytes = collect_terminal_input(&ctx);
@@ -2783,6 +2817,10 @@ fn collect_terminal_input(ctx: &egui::Context) -> Vec<u8> {
                     let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
                     out.extend_from_slice(normalized.as_bytes());
                 }
+                // egui-winit turns Ctrl+C / Ctrl+X into clipboard events; the
+                // shell expects the raw control characters.
+                Event::Copy => out.push(0x03),
+                Event::Cut => out.push(0x18),
                 Event::Key {
                     key,
                     pressed: true,
@@ -2801,6 +2839,10 @@ fn collect_terminal_input(ctx: &egui::Context) -> Vec<u8> {
                         if matches!(key, Key::V) {
                             // Ctrl+V is delivered as Event::Paste by the
                             // integration; do not also send SYN.
+                            continue;
+                        }
+                        if matches!(key, Key::C | Key::X) {
+                            // Delivered as Event::Copy / Event::Cut.
                             continue;
                         }
                         let name = key.name();
@@ -2994,6 +3036,9 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::CTRL,
         });
+        // egui-winit also emits the clipboard event for Ctrl+C; the shell must
+        // get exactly one 0x03.
+        raw.events.push(egui::Event::Copy);
         let mut bytes = Vec::new();
         let mut output = ctx.run_ui(raw, |_ui| {
             bytes = collect_terminal_input(&ctx);
@@ -3014,6 +3059,7 @@ mod tests {
             (Key::Tab, Modifiers::NONE),
             (Key::Escape, Modifiers::NONE),
             (Key::C, Modifiers::CTRL),
+            (Key::X, Modifiers::CTRL),
         ] {
             raw.events.push(egui::Event::Key {
                 key,
@@ -3023,12 +3069,14 @@ mod tests {
                 modifiers,
             });
         }
+        raw.events.push(egui::Event::Copy);
+        raw.events.push(egui::Event::Cut);
         let mut bytes = Vec::new();
         let mut output = ctx.run_ui(raw, |_ui| {
             bytes = collect_terminal_input(&ctx);
         });
         output.textures_delta.clear();
-        assert_eq!(bytes, b" \t\x1b\x03");
+        assert_eq!(bytes, b" \t\x1b\x03\x18");
     }
 
     #[test]
@@ -4640,5 +4688,122 @@ mod tests {
 
         state.selection.clear();
         assert!(!state.center_selection());
+    }
+    #[test]
+    fn terminal_zoom_never_requests_a_resize() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let id = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        state.camera.set_zoom_immediate(1.2);
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+        let target = {
+            let runtime = state.runtime.get(&id).expect("runtime");
+            (runtime.terminal.target_cols, runtime.terminal.target_rows)
+        };
+        state.take_requests();
+
+        for zoom in [0.5_f32, 0.2, 1.0, 1.2] {
+            state.camera.set_zoom_immediate(zoom);
+            run_frames(&ctx, &mut state, screen, vec![vec![]]);
+            assert!(
+                !state
+                    .take_requests()
+                    .iter()
+                    .any(|request| matches!(request, CanvasRequest::TerminalResize { .. })),
+                "zoom {zoom} must not reflow the shell"
+            );
+            let runtime = state.runtime.get(&id).expect("runtime");
+            assert_eq!(
+                (runtime.terminal.target_cols, runtime.terminal.target_rows),
+                target
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_resize_is_one_request_after_the_debounce() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let id = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        state.camera.set_zoom_immediate(1.2);
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+        state.take_requests();
+
+        if let Some(node) = state.doc.node_mut(&id) {
+            node.width += 220.0;
+        }
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+        assert!(
+            state.take_requests().is_empty(),
+            "the resize must wait for the debounce"
+        );
+        {
+            let runtime = state.runtime.get(&id).expect("runtime");
+            let due = runtime.terminal.resize_due.expect("resize scheduled");
+            assert!(
+                due.saturating_duration_since(Instant::now()) >= Duration::from_millis(250),
+                "debounce must be about 300 ms"
+            );
+        }
+
+        // Another size change restarts the window and still sends nothing.
+        if let Some(node) = state.doc.node_mut(&id) {
+            node.height += 80.0;
+        }
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+        assert!(state.take_requests().is_empty());
+
+        if let Some(runtime) = state.runtime.get_mut(&id) {
+            runtime.terminal.resize_due = Some(Instant::now());
+        }
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+        let requests = state.take_requests();
+        let resizes: Vec<_> = requests
+            .iter()
+            .filter_map(|request| match request {
+                CanvasRequest::TerminalResize { cols, rows, .. } => Some((*cols, *rows)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resizes.len(), 1, "exactly one resize per gesture");
+        let target = {
+            let runtime = state.runtime.get(&id).expect("runtime");
+            (runtime.terminal.target_cols, runtime.terminal.target_rows)
+        };
+        assert_eq!(resizes[0], target);
+
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+        assert!(
+            !state
+                .take_requests()
+                .iter()
+                .any(|request| matches!(request, CanvasRequest::TerminalResize { .. })),
+            "no duplicate resize after the debounce fired"
+        );
+    }
+
+    #[test]
+    fn terminal_focus_survives_lod_zero_and_one() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut state = CanvasState::new();
+        let id = state.add_terminal_card(WorldPos::new(0.0, 0.0));
+        state.camera.set_zoom_immediate(1.2);
+        run_frames(&ctx, &mut state, screen, vec![vec![]]);
+        state.focus_terminal(&id);
+        assert_eq!(state.terminal_focus_id(), Some(id.clone()));
+
+        for zoom in [0.5_f32, 0.2] {
+            state.camera.set_zoom_immediate(zoom);
+            run_frames(&ctx, &mut state, screen, vec![vec![]]);
+            assert_eq!(
+                state.terminal_focus_id(),
+                Some(id.clone()),
+                "zoom {zoom} must not drop the shell focus"
+            );
+            assert!(state.selection.contains(&id));
+        }
     }
 }

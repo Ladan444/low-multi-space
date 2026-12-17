@@ -606,6 +606,50 @@ fn spawn_request(
     snapshots: Arc<SnapshotInbox>,
     workflows: Arc<WorkflowRuns>,
 ) {
+    // Terminal input, resize and scroll only enqueue commands, so they run
+    // synchronously on the dispatcher thread. That keeps the FIFO order of
+    // 26 separate writes intact; spawning a task per byte would reorder them.
+    match &request {
+        CoreRequest::TerminalInput { id, bytes } => {
+            if let Some(session) = terminal_session(&terminals, id) {
+                if let Err(error) = session.write(bytes) {
+                    send_event(
+                        &events,
+                        &repaint,
+                        CoreEvent::TerminalError {
+                            id: id.clone(),
+                            message: error.to_string(),
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        CoreRequest::TerminalResize { id, cols, rows } => {
+            if let Some(session) = terminal_session(&terminals, id) {
+                if let Err(error) = session.resize(*cols, *rows) {
+                    send_event(
+                        &events,
+                        &repaint,
+                        CoreEvent::TerminalError {
+                            id: id.clone(),
+                            message: error.to_string(),
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        CoreRequest::TerminalScroll { id, delta } => {
+            if let Some(session) = terminal_session(&terminals, id) {
+                session.scroll(*delta);
+                repaint.request_repaint();
+            }
+            return;
+        }
+        _ => {}
+    }
+
     handle.spawn(async move {
         match request {
             CoreRequest::SpawnTerminal { id, spec } => {
@@ -624,62 +668,13 @@ fn spawn_request(
                 if let Ok(mut current) = terminal_palette.lock() {
                     *current = palette;
                 }
-                let mut refreshed = false;
+                // The session thread emits a fresh snapshot for the new palette.
                 if let Ok(map) = terminals.lock() {
-                    for (id, session) in map.iter() {
+                    for (_, session) in map.iter() {
                         session.set_palette(palette);
-                        // Re-resolve the visible cells with the new palette:
-                        // cached rows would otherwise keep the old colours.
-                        if let Some(snapshot) = session.snapshot() {
-                            if snapshots.push(id.clone(), snapshot) {
-                                refreshed = true;
-                            }
-                        }
                     }
-                }
-                if refreshed {
-                    let _ = wake_snapshot(&events, &repaint);
                 }
                 repaint.request_repaint();
-            }
-            CoreRequest::TerminalInput { id, bytes } => {
-                let session = terminal_session(&terminals, &id);
-                if let Some(session) = session {
-                    let result = tokio::task::spawn_blocking(move || session.write(&bytes)).await;
-                    if let Ok(Err(error)) = result {
-                        send_event(
-                            &events,
-                            &repaint,
-                            CoreEvent::TerminalError {
-                                id,
-                                message: error.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-            CoreRequest::TerminalResize { id, cols, rows } => {
-                let session = terminal_session(&terminals, &id);
-                if let Some(session) = session {
-                    let result =
-                        tokio::task::spawn_blocking(move || session.resize(cols, rows)).await;
-                    if let Ok(Err(error)) = result {
-                        send_event(
-                            &events,
-                            &repaint,
-                            CoreEvent::TerminalError {
-                                id,
-                                message: error.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-            CoreRequest::TerminalScroll { id, delta } => {
-                if let Some(session) = terminal_session(&terminals, &id) {
-                    session.scroll(delta);
-                    repaint.request_repaint();
-                }
             }
             CoreRequest::TerminalClose { id } => {
                 let session = terminals.lock().ok().and_then(|mut map| map.remove(&id));
@@ -1525,7 +1520,13 @@ mod tests {
         let mut refreshed = None;
         while Instant::now() < deadline && refreshed.is_none() {
             for (frame_id, snapshot) in bridge.take_terminal_snapshots() {
-                if frame_id == id && snapshot.plain_text().contains("keeper") {
+                if frame_id == id
+                    && snapshot.plain_text().contains("keeper")
+                    && snapshot
+                        .cells
+                        .iter()
+                        .any(|cell| cell.ch != ' ' && cell.fg == foreground)
+                {
                     refreshed = Some(snapshot);
                 }
             }
@@ -1772,6 +1773,84 @@ command = "local-agent"
                 .join(".low-multi-space")
                 .join("index.json")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn terminal_bridge_orders_input_resizes_and_scrolls() {
+        let ctx = egui::Context::default();
+        let bridge = CoreBridge::new(ctx);
+        let id = NodeId::new("term-bridge").expect("id");
+        let command = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned());
+        bridge.send(CoreRequest::SpawnTerminal {
+            id: id.clone(),
+            spec: TerminalSpec::command(command, vec!["/Q".to_owned()], 80, 24),
+        });
+
+        let mut wait_for =
+            |bridge: &CoreBridge, predicate: &mut dyn FnMut(&TerminalSnapshot) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    for (frame_id, snapshot) in bridge.take_terminal_snapshots() {
+                        if frame_id == id && predicate(&snapshot) {
+                            return true;
+                        }
+                    }
+                    let _ = bridge.drain();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                false
+            };
+        assert!(
+            wait_for(&bridge, &mut |snapshot| snapshot.cursor.is_some()),
+            "shell never produced a prompt"
+        );
+
+        let alphabet = "abcdefghijklmnopqrstuvwxyz";
+        for ch in alphabet.chars() {
+            bridge.send(CoreRequest::TerminalInput {
+                id: id.clone(),
+                bytes: ch.to_string().into_bytes(),
+            });
+        }
+        assert!(
+            wait_for(&bridge, &mut |snapshot| {
+                snapshot.plain_text().contains(alphabet)
+            }),
+            "26 separate writes must echo in order"
+        );
+
+        bridge.send(CoreRequest::TerminalResize {
+            id: id.clone(),
+            cols: 100,
+            rows: 30,
+        });
+        assert!(
+            wait_for(&bridge, &mut |snapshot| {
+                snapshot.cols == 100 && snapshot.rows == 30
+            }),
+            "resize must be reflected in a snapshot"
+        );
+
+        let lines: String = (0..60).map(|line| format!("echo L{line}\r\n")).collect();
+        bridge.send(CoreRequest::TerminalInput {
+            id: id.clone(),
+            bytes: lines.into_bytes(),
+        });
+        assert!(
+            wait_for(&bridge, &mut |snapshot| {
+                snapshot.plain_text().contains("L59")
+            }),
+            "the shell never printed the scrollback marker"
+        );
+
+        bridge.send(CoreRequest::TerminalScroll {
+            id: id.clone(),
+            delta: 5,
+        });
+        assert!(
+            wait_for(&bridge, &mut |snapshot| snapshot.display_offset > 0),
+            "scroll must produce a snapshot without new output"
         );
     }
 }

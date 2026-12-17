@@ -38,11 +38,17 @@ pub struct TerminalView {
     pub snapshot: Option<TerminalSnapshot>,
     pub requested_cols: u16,
     pub requested_rows: u16,
+    /// Target grid from the world-size of the card (zoom independent).
+    pub target_cols: u16,
+    pub target_rows: u16,
+    /// Last grid actually sent to the shell with spawn/resize.
+    pub grid_sent: Option<(u16, u16)>,
+    /// Debounce deadline for `TerminalResize`.
+    pub resize_due: Option<Instant>,
     pub spawn_requested: bool,
     pub exited: Option<Option<u32>>,
     pub error: Option<String>,
     pub pid: Option<u32>,
-    pub last_resize: Option<Instant>,
     cache: TerminalRenderCache,
 }
 
@@ -73,11 +79,14 @@ impl Default for TerminalView {
             snapshot: None,
             requested_cols: 80,
             requested_rows: 24,
+            target_cols: 80,
+            target_rows: 24,
+            grid_sent: None,
+            resize_due: None,
             spawn_requested: false,
             exited: None,
             error: None,
             pid: None,
-            last_resize: None,
             cache: TerminalRenderCache::default(),
         }
     }
@@ -89,10 +98,14 @@ impl TerminalView {
     }
 
     pub fn preview_line(&self) -> String {
+        self.preview_lines(1).pop().unwrap_or_default()
+    }
+
+    /// Last non-empty snapshot lines, oldest first.
+    pub fn preview_lines(&self, max: usize) -> Vec<String> {
         self.snapshot
             .as_ref()
-            .map(TerminalSnapshot::last_non_empty_line)
-            .filter(|line| !line.trim().is_empty())
+            .map(|snapshot| snapshot.last_non_empty_lines(max))
             .unwrap_or_default()
     }
 }
@@ -555,7 +568,15 @@ pub fn show_card(
 
     if lod == Lod::One {
         if !is_group {
-            paint_snippet(&painter, node, runtime, body_rect, zoom, palette);
+            if node.is_terminal() {
+                paint_terminal_preview(&painter, node, runtime, body_rect, zoom, palette);
+            } else {
+                paint_snippet(&painter, node, runtime, body_rect, zoom, palette);
+            }
+        }
+    } else if lod == Lod::Zero {
+        if node.is_terminal() {
+            paint_terminal_state(&painter, runtime, body_rect, palette);
         }
     } else if lod == Lod::Two && body_rect.width() > 12.0 && body_rect.height() > 12.0 {
         let mut child = ui.new_child(
@@ -969,11 +990,26 @@ fn show_terminal(
         .x
         .max(1.0);
     let row_height = (font_size * TERMINAL_LINE_HEIGHT).max(1.0);
-    let cols = ((body_rect.width() / char_width).floor() as usize).clamp(2, 400) as u16;
-    let rows = ((body_rect.height() / row_height).floor() as usize).clamp(1, 200) as u16;
-    if runtime.terminal.requested_cols != cols || runtime.terminal.requested_rows != rows {
-        outcome.terminal_grid = Some((cols, rows));
-    }
+    // The shell grid follows the world size at zoom 1, so zooming never
+    // reflows the program. The visible area still follows the zoomed body.
+    let base_font = FontId::monospace(TERMINAL_FONT_BASE);
+    let base_char_width = painter
+        .layout_no_wrap("M".to_owned(), base_font, palette.text)
+        .size()
+        .x
+        .max(1.0);
+    let base_row_height = (TERMINAL_FONT_BASE * TERMINAL_LINE_HEIGHT).max(1.0);
+    let scale = zoom.max(0.01);
+    let world_width = f64::from(body_rect.width() / scale);
+    let world_height = f64::from(body_rect.height() / scale);
+    let target_cols =
+        ((world_width / f64::from(base_char_width)).floor() as usize).clamp(20, 400) as u16;
+    let target_rows =
+        ((world_height / f64::from(base_row_height)).floor() as usize).clamp(5, 200) as u16;
+    outcome.terminal_grid = Some((target_cols, target_rows));
+
+    let screen_cols = ((body_rect.width() / char_width).floor() as usize).clamp(2, 400) as u16;
+    let screen_rows = ((body_rect.height() / row_height).floor() as usize).clamp(1, 200) as u16;
 
     let response = ui.interact(
         body_rect,
@@ -1014,16 +1050,16 @@ fn show_terminal(
 
     let painter = painter.with_clip_rect(body_rect);
     let background = palette.canvas_bg;
-    let visible_rows = usize::from(rows).min(snapshot.rows);
-    let visible_cols = usize::from(cols).min(snapshot.cols);
+    let visible_rows = usize::from(screen_rows).min(snapshot.rows);
+    let visible_cols = usize::from(screen_cols).min(snapshot.cols);
     let default_cell = TerminalCellColors {
         fg: palette.text,
         bg: background,
     };
 
     let cache_key = TerminalCacheKey {
-        cols,
-        rows,
+        cols: screen_cols,
+        rows: screen_rows,
         font_bits: font_size.to_bits(),
         char_width_bits: char_width.to_bits(),
     };
@@ -1306,6 +1342,56 @@ fn show_runner(
                 .wrap(),
             );
         });
+}
+
+fn paint_terminal_preview(
+    painter: &egui::Painter,
+    node: &CanvasNode,
+    runtime: &CardRuntime,
+    body_rect: Rect,
+    zoom: f32,
+    palette: &Palette,
+) {
+    if body_rect.width() < 20.0 || body_rect.height() < 12.0 {
+        return;
+    }
+    let font_size = quantize_font(11.0 * zoom).clamp(6.0, 24.0);
+    let row_height = (font_size * TERMINAL_LINE_HEIGHT).max(1.0);
+    let max_lines = ((body_rect.height() / row_height).floor() as usize).clamp(1, 3);
+    let mut lines = runtime.terminal.preview_lines(max_lines);
+    if lines.is_empty() {
+        let fallback = node
+            .lms_command()
+            .filter(|command| !command.trim().is_empty())
+            .unwrap_or("Terminal");
+        lines.push(fallback.to_owned());
+    }
+    let text = lines.join("\n");
+    let font = FontId::monospace(font_size);
+    let galley = painter.layout(text, font, palette.text_weak, body_rect.width());
+    painter
+        .with_clip_rect(body_rect)
+        .galley(body_rect.min, galley, palette.text_weak);
+}
+
+fn paint_terminal_state(
+    painter: &egui::Painter,
+    runtime: &CardRuntime,
+    body_rect: Rect,
+    palette: &Palette,
+) {
+    if body_rect.width() < 4.0 || body_rect.height() < 4.0 {
+        return;
+    }
+    let color = if runtime.terminal.error.is_some() {
+        palette.danger
+    } else if runtime.terminal.exited.is_some() {
+        palette.text_faint
+    } else {
+        palette.accent_terminal
+    };
+    painter.rect_filled(body_rect, 3, color.gamma_multiply(0.25));
+    painter.rect_stroke(body_rect, 3, Stroke::new(1.0, color), StrokeKind::Inside);
 }
 
 fn paint_snippet(

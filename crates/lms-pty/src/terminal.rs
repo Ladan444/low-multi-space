@@ -5,9 +5,11 @@
 //! render thread only paints snapshots, so parsing and I/O never block a
 //! frame.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,11 +22,9 @@ use alacritty_terminal::tty::{
     self, ChildEvent, EventedPty, EventedReadWrite, Options, Pty, Shell,
 };
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use polling::{Events, Poller};
 
 use crate::{PtyError, ShellSpec};
-
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(33);
-const READ_BUFFER: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct TerminalDimensions {
@@ -281,17 +281,31 @@ impl TerminalSnapshot {
 
     /// Last non-empty visible line (used by LOD 1 previews).
     pub fn last_non_empty_line(&self) -> String {
+        self.last_non_empty_lines(1).pop().unwrap_or_default()
+    }
+
+    /// Last `count` non-empty rows, oldest first.
+    pub fn last_non_empty_lines(&self, count: usize) -> Vec<String> {
+        let mut lines = Vec::with_capacity(count.min(3));
+        if count == 0 {
+            return lines;
+        }
         for row in (0..self.rows).rev() {
             let line: String = (0..self.cols)
                 .filter_map(|col| self.cell(row, col))
                 .map(|cell| cell.ch)
                 .collect();
             let trimmed = line.trim_end();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
+            if trimmed.is_empty() {
+                continue;
+            }
+            lines.push(trimmed.to_owned());
+            if lines.len() == count {
+                break;
             }
         }
-        String::new()
+        lines.reverse();
+        lines
     }
 
     pub fn plain_text(&self) -> String {
@@ -587,13 +601,177 @@ impl TerminalModel {
 }
 
 /// Live ConPTY/Unix PTY session.
+/// Snapshot cadence: 16 ms, i.e. one per 60 Hz frame at most.
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(16);
+const READ_BUFFER: usize = 16 * 1024;
+/// Command queue cap; a runaway producer must not grow memory without bound.
+const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+/// Give the child two seconds to report its exit after `Kill`.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IoCmd {
+    Write(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Kill,
+}
+
+/// Ordered command queue shared by the UI handle and the session thread.
+#[derive(Default)]
+struct CommandQueue {
+    queue: Mutex<VecDeque<IoCmd>>,
+    queued_bytes: AtomicUsize,
+}
+
+impl CommandQueue {
+    fn push_write(&self, bytes: Vec<u8>) -> Result<(), PtyError> {
+        let len = bytes.len();
+        let queued = self.queued_bytes.fetch_add(len, Ordering::SeqCst);
+        if queued.saturating_add(len) > MAX_QUEUED_BYTES {
+            self.queued_bytes.fetch_sub(len, Ordering::SeqCst);
+            return Err(PtyError::Io(
+                "terminal input queue is full (4 MiB)".to_owned(),
+            ));
+        }
+        match self.queue.lock() {
+            Ok(mut queue) => {
+                queue.push_back(IoCmd::Write(bytes));
+                Ok(())
+            }
+            Err(_) => {
+                self.queued_bytes.fetch_sub(len, Ordering::SeqCst);
+                Err(PtyError::Io("terminal command queue poisoned".to_owned()))
+            }
+        }
+    }
+
+    fn push_resize(&self, cols: u16, rows: u16) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        let merge = matches!(queue.back(), Some(IoCmd::Resize { .. }));
+        if merge {
+            if let Some(IoCmd::Resize {
+                cols: target_cols,
+                rows: target_rows,
+            }) = queue.back_mut()
+            {
+                *target_cols = cols;
+                *target_rows = rows;
+            }
+        } else {
+            queue.push_back(IoCmd::Resize { cols, rows });
+        }
+    }
+
+    fn push_kill(&self) {
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        if !matches!(queue.back(), Some(IoCmd::Kill)) {
+            queue.push_back(IoCmd::Kill);
+        }
+    }
+
+    fn drain(&self) -> Vec<IoCmd> {
+        let Ok(mut queue) = self.queue.lock() else {
+            return Vec::new();
+        };
+        let commands: Vec<IoCmd> = queue.drain(..).collect();
+        let bytes: usize = commands
+            .iter()
+            .map(|command| match command {
+                IoCmd::Write(bytes) => bytes.len(),
+                _ => 0,
+            })
+            .sum();
+        self.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+        commands
+    }
+}
+
+/// Snapshot cadence: first byte immediately, then at most once per 16 ms,
+/// with the tail guaranteed to flush at the deadline even if output stops.
+#[derive(Debug, Default)]
+pub struct SnapshotScheduler {
+    dirty: bool,
+    next: Option<Instant>,
+    last_snapshot: Option<Instant>,
+}
+
+impl SnapshotScheduler {
+    pub fn on_bytes(&mut self, now: Instant) {
+        self.dirty = true;
+        let due = match self.last_snapshot {
+            None => now,
+            Some(last) => {
+                let target = last + SNAPSHOT_INTERVAL;
+                if now >= target { now } else { target }
+            }
+        };
+        self.next = Some(match self.next {
+            Some(current) => current.min(due),
+            None => due,
+        });
+    }
+
+    /// Scroll/palette changes need a fresh snapshot right away.
+    pub fn request(&mut self, now: Instant) {
+        self.dirty = true;
+        self.next = Some(now);
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.next
+    }
+
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        let Some(due) = self.next else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        self.next = None;
+        if !self.dirty {
+            return false;
+        }
+        self.dirty = false;
+        self.last_snapshot = Some(now);
+        true
+    }
+}
+
+struct Shared {
+    queue: CommandQueue,
+    needs_snapshot: AtomicBool,
+    poll: Arc<Poller>,
+}
+
+impl Shared {
+    fn notify(&self) {
+        let _ = self.poll.notify();
+    }
+}
+
+#[cfg(windows)]
+const PTY_CHILD_EVENT_TOKEN: usize = alacritty_terminal::tty::PTY_CHILD_EVENT_TOKEN;
+#[cfg(windows)]
+const PTY_READ_WRITE_TOKEN: usize = alacritty_terminal::tty::PTY_READ_WRITE_TOKEN;
+#[cfg(unix)]
+const PTY_CHILD_EVENT_TOKEN: usize = 1;
+#[cfg(unix)]
+const PTY_READ_WRITE_TOKEN: usize = 0;
+
+/// A running shell. The PTY itself is owned by the session thread; this handle
+/// only queues input and reads model snapshots.
 pub struct TerminalSession {
-    pty: Arc<Mutex<Pty>>,
+    shared: Arc<Shared>,
     model: Arc<Mutex<TerminalModel>>,
-    stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     program: String,
     pid: Option<u32>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TerminalSession {
@@ -615,30 +793,34 @@ impl TerminalSession {
         let pty = tty::new(&options, window_size, 0)
             .map_err(|error| PtyError::Spawn(error.to_string()))?;
         let pid = pty_pid(&pty);
-        let pty = Arc::new(Mutex::new(pty));
+        let poll = Arc::new(Poller::new().map_err(|error| PtyError::Io(error.to_string()))?);
+        let shared = Arc::new(Shared {
+            queue: CommandQueue::default(),
+            needs_snapshot: AtomicBool::new(false),
+            poll,
+        });
         let model = Arc::new(Mutex::new(TerminalModel::new(
             usize::from(spec.cols.max(2)),
             usize::from(spec.rows.max(1)),
             spec.scrollback,
         )));
-        let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
-
-        spawn_reader_thread(
-            Arc::clone(&pty),
+        let thread = spawn_io_thread(
+            pty,
+            Arc::clone(&shared),
             Arc::clone(&model),
-            Arc::clone(&stop),
             Arc::clone(&alive),
             sink,
-        );
+        )
+        .ok_or_else(|| PtyError::Spawn("failed to start the terminal I/O thread".to_owned()))?;
 
         Ok(Self {
-            pty,
+            shared,
             model,
-            stop,
             alive,
             program: spec.program,
             pid,
+            thread: Some(thread),
         })
     }
 
@@ -647,36 +829,22 @@ impl TerminalSession {
         if let Ok(mut model) = self.model.lock() {
             model.set_palette(palette);
         }
+        self.shared.needs_snapshot.store(true, Ordering::Relaxed);
+        self.shared.notify();
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<(), PtyError> {
-        let mut pty = self
-            .pty
-            .lock()
-            .map_err(|_| PtyError::Io("terminal pty poisoned".to_owned()))?;
-        let writer = pty.writer();
-        writer
-            .write_all(bytes)
-            .and_then(|()| writer.flush())
-            .map_err(|error| PtyError::Io(error.to_string()))
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.shared.queue.push_write(bytes.to_vec())?;
+        self.shared.notify();
+        Ok(())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PtyError> {
-        let cols = cols.max(2);
-        let rows = rows.max(1);
-        if let Ok(mut model) = self.model.lock() {
-            model.resize(usize::from(cols), usize::from(rows));
-        }
-        let mut pty = self
-            .pty
-            .lock()
-            .map_err(|_| PtyError::Io("terminal pty poisoned".to_owned()))?;
-        pty.on_resize(WindowSize {
-            num_lines: rows,
-            num_cols: cols,
-            cell_width: 8,
-            cell_height: 16,
-        });
+        self.shared.queue.push_resize(cols.max(2), rows.max(1));
+        self.shared.notify();
         Ok(())
     }
 
@@ -684,12 +852,16 @@ impl TerminalSession {
         if let Ok(mut model) = self.model.lock() {
             model.scroll(delta);
         }
+        self.shared.needs_snapshot.store(true, Ordering::Relaxed);
+        self.shared.notify();
     }
 
     pub fn scroll_page(&self, up: bool) {
         if let Ok(mut model) = self.model.lock() {
             model.scroll_page(up);
         }
+        self.shared.needs_snapshot.store(true, Ordering::Relaxed);
+        self.shared.notify();
     }
 
     pub fn snapshot(&self) -> Option<TerminalSnapshot> {
@@ -697,18 +869,8 @@ impl TerminalSession {
     }
 
     pub fn kill(&self) -> Result<(), PtyError> {
-        self.stop.store(true, Ordering::Relaxed);
-        #[cfg(windows)]
-        {
-            if let Ok(pty) = self.pty.lock() {
-                let handle = pty.child_watcher().raw_handle();
-                if !handle.is_null() {
-                    unsafe {
-                        windows_sys::Win32::System::Threading::TerminateProcess(handle, 1);
-                    }
-                }
-            }
-        }
+        self.shared.queue.push_kill();
+        self.shared.notify();
         Ok(())
     }
 
@@ -728,6 +890,9 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.kill();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -742,80 +907,467 @@ fn pty_pid(pty: &Pty) -> Option<u32> {
     }
 }
 
-fn spawn_reader_thread(
-    pty: Arc<Mutex<Pty>>,
+fn spawn_io_thread(
+    pty: Pty,
+    shared: Arc<Shared>,
     model: Arc<Mutex<TerminalModel>>,
-    stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     sink: TerminalEventSink,
-) {
-    let _ = std::thread::Builder::new()
-        .name("lms-pty-reader".to_owned())
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("lms-pty-io".to_owned())
         .spawn(move || {
-            let mut buffer = vec![0u8; READ_BUFFER];
-            let mut sent_any = false;
-            let mut last_emit = Instant::now()
-                .checked_sub(SNAPSHOT_INTERVAL)
-                .unwrap_or_else(Instant::now);
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (read_count, exit_code) = {
-                    let mut guard = match pty.lock() {
-                        Ok(guard) => guard,
-                        Err(_) => break,
-                    };
-                    let read_count = match guard.reader().read(&mut buffer) {
-                        Ok(count) => count,
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                            continue;
-                        }
-                        Err(error) => {
-                            sink(TerminalEvent::Error(error.to_string()));
-                            break;
-                        }
-                    };
-                    if read_count > 0 {
-                        if let Ok(mut model) = model.lock() {
-                            model.feed(&buffer[..read_count]);
-                            if !sent_any || last_emit.elapsed() >= SNAPSHOT_INTERVAL {
-                                sink(TerminalEvent::Snapshot(model.snapshot()));
-                                sent_any = true;
-                                last_emit = Instant::now();
-                            }
-                        }
-                    }
-                    let exit_code = match guard.next_child_event() {
-                        Some(ChildEvent::Exited(status)) => Some(
-                            status
-                                .and_then(|status| status.code())
-                                .map(|code| code as u32),
-                        ),
-                        _ => None,
-                    };
-                    (read_count, exit_code)
-                };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                io_loop(pty, &shared, &model, &alive, &sink);
+            }));
+            if result.is_err() {
+                alive.store(false, Ordering::Relaxed);
+                sink(TerminalEvent::Error(
+                    "terminal I/O thread panicked".to_owned(),
+                ));
+            }
+        })
+        .ok()
+}
 
-                if let Some(code) = exit_code {
-                    alive.store(false, Ordering::Relaxed);
-                    if let Ok(model) = model.lock() {
-                        sink(TerminalEvent::Snapshot(model.snapshot()));
+fn io_loop(
+    mut pty: Pty,
+    shared: &Shared,
+    model: &Mutex<TerminalModel>,
+    alive: &AtomicBool,
+    sink: &TerminalEventSink,
+) {
+    let poll = &shared.poll;
+    let mut events =
+        Events::with_capacity(NonZeroUsize::new(64).expect("terminal poller capacity is non-zero"));
+    let mut read_buffer = vec![0u8; READ_BUFFER];
+    let mut write_buffer: Vec<u8> = Vec::new();
+    let mut write_offset = 0usize;
+    let mut write_interest = false;
+    let mut scheduler = SnapshotScheduler::default();
+    let mut kill_deadline: Option<Instant> = None;
+
+    if let Err(error) =
+        unsafe { pty.register(poll, polling::Event::readable(0), polling::PollMode::Level) }
+    {
+        alive.store(false, Ordering::Relaxed);
+        sink(TerminalEvent::Error(error.to_string()));
+        return;
+    }
+
+    loop {
+        // 1. Commands: ordered writes and the latest resize.
+        for command in shared.queue.drain() {
+            match command {
+                IoCmd::Write(bytes) => write_buffer.extend_from_slice(&bytes),
+                IoCmd::Resize { cols, rows } => {
+                    if let Ok(mut model) = model.lock() {
+                        model.resize(usize::from(cols), usize::from(rows));
                     }
-                    sink(TerminalEvent::Exited { code });
-                    break;
+                    pty.on_resize(WindowSize {
+                        num_lines: rows,
+                        num_cols: cols,
+                        cell_width: 8,
+                        cell_height: 16,
+                    });
+                    scheduler.request(Instant::now());
                 }
-                if read_count == 0 {
-                    std::thread::sleep(Duration::from_millis(6));
+                IoCmd::Kill => {
+                    terminate(&mut pty);
+                    kill_deadline.get_or_insert_with(|| Instant::now() + KILL_GRACE);
                 }
             }
-        });
+        }
+
+        // 2. Try to flush input immediately instead of waiting for `writable`.
+        if !write_buffer.is_empty() {
+            match flush_write(&mut pty, &mut write_buffer, &mut write_offset) {
+                Ok(()) => {}
+                Err(error) => {
+                    alive.store(false, Ordering::Relaxed);
+                    sink(TerminalEvent::Error(error));
+                    break;
+                }
+            }
+        }
+
+        // 3. Scroll/palette requests produce a snapshot without new bytes.
+        let now = Instant::now();
+        if shared.needs_snapshot.swap(false, Ordering::Relaxed) {
+            scheduler.request(now);
+        }
+        if scheduler.take_due(now) {
+            emit_snapshot(model, sink);
+        }
+
+        if kill_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+
+        // 4. Register write interest only when it changes.
+        let needs_write = !write_buffer.is_empty();
+        if needs_write != write_interest {
+            let mut interest = polling::Event::readable(0);
+            interest.writable = needs_write;
+            if let Err(error) = pty.reregister(poll, interest, polling::PollMode::Level) {
+                alive.store(false, Ordering::Relaxed);
+                sink(TerminalEvent::Error(error.to_string()));
+                break;
+            }
+            write_interest = needs_write;
+        }
+
+        // 5. Wait until the snapshot deadline (or the kill grace period).
+        let mut timeout = scheduler
+            .deadline()
+            .map(|due| due.saturating_duration_since(Instant::now()));
+        if let Some(deadline) = kill_deadline {
+            let grace = deadline.saturating_duration_since(Instant::now());
+            timeout = Some(timeout.map_or(grace, |wait| wait.min(grace)));
+        }
+        events.clear();
+        match poll.wait(&mut events, timeout) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                alive.store(false, Ordering::Relaxed);
+                sink(TerminalEvent::Error(error.to_string()));
+                break;
+            }
+        }
+
+        // 6. PTY events.
+        let mut exited = false;
+        for event in events.iter() {
+            if event.key == PTY_CHILD_EVENT_TOKEN {
+                if let Some(ChildEvent::Exited(status)) = pty.next_child_event() {
+                    // Drain what the child wrote before dying.
+                    if let Err(error) =
+                        read_output(&mut pty, &mut read_buffer, model, &mut scheduler)
+                    {
+                        sink(TerminalEvent::Error(error));
+                    }
+                    let code = status
+                        .and_then(|status| status.code())
+                        .map(|code| code as u32);
+                    emit_snapshot(model, sink);
+                    alive.store(false, Ordering::Relaxed);
+                    sink(TerminalEvent::Exited { code });
+                    exited = true;
+                    break;
+                }
+            } else if event.key == PTY_READ_WRITE_TOKEN {
+                if event.readable {
+                    if let Err(error) =
+                        read_output(&mut pty, &mut read_buffer, model, &mut scheduler)
+                    {
+                        alive.store(false, Ordering::Relaxed);
+                        sink(TerminalEvent::Error(error));
+                        exited = true;
+                        break;
+                    }
+                }
+                if event.writable && !write_buffer.is_empty() {
+                    if let Err(error) = flush_write(&mut pty, &mut write_buffer, &mut write_offset)
+                    {
+                        alive.store(false, Ordering::Relaxed);
+                        sink(TerminalEvent::Error(error));
+                        exited = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if exited {
+            break;
+        }
+
+        // 7. Emit a snapshot that became due while reading.
+        let now = Instant::now();
+        if scheduler.take_due(now) {
+            emit_snapshot(model, sink);
+        }
+    }
+
+    let _ = pty.deregister(poll);
+}
+
+fn emit_snapshot(model: &Mutex<TerminalModel>, sink: &TerminalEventSink) {
+    if let Ok(model) = model.lock() {
+        let snapshot = model.snapshot();
+        drop(model);
+        sink(TerminalEvent::Snapshot(snapshot));
+    }
+}
+
+/// Read until the unblocked PTY reports no more data. `Ok(0)` on Windows/macOS
+/// means "nothing right now", not EOF, so it only ends the current burst.
+fn read_output(
+    pty: &mut Pty,
+    buffer: &mut [u8],
+    model: &Mutex<TerminalModel>,
+    scheduler: &mut SnapshotScheduler,
+) -> Result<(), String> {
+    let mut processed = 0usize;
+    loop {
+        match pty.reader().read(buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => {
+                if let Ok(mut model) = model.lock() {
+                    model.feed(&buffer[..count]);
+                }
+                scheduler.on_bytes(Instant::now());
+                processed += count;
+                // Do not starve snapshots during a flood.
+                if processed >= 256 * 1024 {
+                    return Ok(());
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+fn flush_write(pty: &mut Pty, buffer: &mut Vec<u8>, offset: &mut usize) -> Result<(), String> {
+    while *offset < buffer.len() {
+        match pty.writer().write(&buffer[*offset..]) {
+            Ok(0) => break,
+            Ok(count) => *offset += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if *offset >= buffer.len() {
+        buffer.clear();
+        *offset = 0;
+    }
+    Ok(())
+}
+
+fn terminate(pty: &mut Pty) {
+    #[cfg(windows)]
+    {
+        let handle = pty.child_watcher().raw_handle();
+        if !handle.is_null() {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(handle, 1);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        // `Child::kill` needs `&mut`, which the tty API does not expose; a
+        // direct signal has the same effect and leaves reaping to alacritty.
+        let pid = pty.child().id();
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn snapshot_scheduler_emits_immediately_then_throttles_and_flushes_the_tail() {
+        let start = Instant::now();
+        let mut scheduler = SnapshotScheduler::default();
+        assert_eq!(scheduler.deadline(), None);
+        assert!(!scheduler.take_due(start));
+
+        // First bytes: a snapshot right away.
+        scheduler.on_bytes(start);
+        assert_eq!(scheduler.deadline(), Some(start));
+        assert!(scheduler.take_due(start));
+        assert!(!scheduler.take_due(start), "no snapshot without new bytes");
+
+        // Bytes inside the 16 ms window schedule the deadline, not a snapshot.
+        let burst = start + Duration::from_millis(4);
+        scheduler.on_bytes(burst);
+        assert_eq!(scheduler.deadline(), Some(start + SNAPSHOT_INTERVAL));
+        assert!(!scheduler.take_due(burst));
+        // The tail must still be flushed even if output stopped.
+        assert!(scheduler.take_due(start + SNAPSHOT_INTERVAL));
+        assert!(!scheduler.take_due(start + Duration::from_millis(40)));
+
+        // After a pause the next bytes are visible immediately.
+        let later = start + Duration::from_millis(100);
+        scheduler.on_bytes(later);
+        assert!(scheduler.take_due(later));
+
+        // Scroll/palette requests skip the window.
+        let requested = later + Duration::from_millis(2);
+        scheduler.request(requested);
+        assert!(scheduler.take_due(requested));
+    }
+
+    #[test]
+    fn command_queue_preserves_order_merges_resizes_and_limits_bytes() {
+        let queue = CommandQueue::default();
+        queue.push_write(vec![0x61]).expect("write a");
+        queue.push_write(vec![0x62]).expect("write b");
+        queue.push_resize(80, 24);
+        queue.push_resize(100, 30);
+        queue.push_resize(120, 40);
+        queue.push_kill();
+        queue.push_kill();
+        assert_eq!(queue.queued_bytes.load(Ordering::SeqCst), 2);
+
+        let commands = queue.drain();
+        assert_eq!(queue.queued_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            commands,
+            vec![
+                IoCmd::Write(vec![0x61]),
+                IoCmd::Write(vec![0x62]),
+                IoCmd::Resize {
+                    cols: 120,
+                    rows: 40
+                },
+                IoCmd::Kill,
+            ]
+        );
+
+        let full = CommandQueue::default();
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..4 {
+            full.push_write(chunk.clone()).expect("4 MiB fits");
+        }
+        assert!(
+            full.push_write(vec![0u8]).is_err(),
+            "a fifth MiB must be rejected"
+        );
+    }
+
+    #[test]
+    fn pty_session_writes_resizes_scrolls_and_kills() {
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sink: TerminalEventSink = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let spec = TerminalSpec::command("cmd", vec!["/Q".into()], 80, 24);
+        let session = TerminalSession::spawn(spec, sink).expect("pty spawn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // 26 individual writes arrive in order.
+        let alphabet = "abcdefghijklmnopqrstuvwxyz";
+        for ch in alphabet.chars() {
+            session.write(ch.to_string().as_bytes()).expect("write");
+        }
+        let mut typed = false;
+        while Instant::now() < deadline {
+            if let Some(snapshot) = session.snapshot() {
+                if snapshot.plain_text().contains(alphabet) {
+                    typed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(typed, "typed characters must echo in order");
+
+        // Resize produces a snapshot with the new grid.
+        session.resize(100, 40).expect("resize");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut resized = false;
+        while Instant::now() < deadline {
+            if let Ok(TerminalEvent::Snapshot(snapshot)) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                if snapshot.cols == 100 && snapshot.rows == 40 {
+                    resized = true;
+                    break;
+                }
+            }
+        }
+        assert!(resized, "resize must emit a snapshot with the new grid");
+
+        // Scrolling emits a snapshot without any new output.
+        for line in 0..60 {
+            session
+                .write(format!("echo L{line}\r\n").as_bytes())
+                .expect("write line");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(snapshot) = session.snapshot() {
+                if snapshot.plain_text().contains("L59") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.scroll(5);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut scrolled = false;
+        while Instant::now() < deadline {
+            if let Ok(TerminalEvent::Snapshot(snapshot)) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                if snapshot.display_offset > 0 {
+                    scrolled = true;
+                    break;
+                }
+            }
+        }
+        assert!(scrolled, "scroll must emit a snapshot with history offset");
+
+        // Kill makes the child exit and the session reports it.
+        session.kill().expect("kill");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(TerminalEvent::Exited { .. }) = rx.recv_timeout(Duration::from_millis(50)) {
+                exited = true;
+                break;
+            }
+        }
+        assert!(exited, "kill must emit TerminalEvent::Exited");
+        assert!(!session.is_alive());
+    }
+
+    #[test]
+    fn pty_session_reports_the_exit_code() {
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sink: TerminalEventSink = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let spec =
+            TerminalSpec::command("cmd", vec!["/C".into(), "exit".into(), "3".into()], 80, 24);
+        let session = TerminalSession::spawn(spec, sink).expect("pty spawn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut code = None;
+        while Instant::now() < deadline {
+            if let Ok(TerminalEvent::Exited { code: exit }) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                code = Some(exit);
+                break;
+            }
+        }
+        assert_eq!(code, Some(Some(3)));
+        drop(session);
+    }
     #[test]
     fn model_parses_text_ansi_and_cursor() {
         let mut model = TerminalModel::new(24, 5, 1000);
@@ -916,6 +1468,67 @@ mod tests {
         assert!(!spec.program.is_empty());
         let spec = TerminalSpec::command("cmd", vec!["/C".into()], 80, 24);
         assert_eq!(spec.args, vec!["/C"]);
+    }
+
+    #[test]
+    #[ignore = "manual echo-latency measurement"]
+    fn echo_latency_probe() {
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sink: TerminalEventSink = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let spec = TerminalSpec::command("cmd", vec!["/Q".into()], 80, 24);
+        let session = TerminalSession::spawn(spec, sink).expect("pty spawn");
+        std::thread::sleep(Duration::from_millis(800));
+        while rx.try_recv().is_ok() {}
+
+        let mut prefix = String::from("lmsx");
+        session.write(prefix.as_bytes()).expect("write prefix");
+        std::thread::sleep(Duration::from_millis(120));
+        while rx.try_recv().is_ok() {}
+        let mut samples = Vec::new();
+        for index in 0..20 {
+            let ch = char::from(b'a' + index);
+            prefix.push(ch);
+            let started = Instant::now();
+            session.write(ch.to_string().as_bytes()).expect("write");
+            let deadline = started + Duration::from_secs(5);
+            let mut seen = false;
+            while Instant::now() < deadline {
+                if let Some(snapshot) = session.snapshot() {
+                    if snapshot.plain_text().contains(&prefix) {
+                        seen = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if seen {
+                samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            } else {
+                eprintln!("echo timeout at {index}");
+            }
+        }
+        let _ = session.kill();
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let at = |q: f64| {
+            if samples.is_empty() {
+                0.0
+            } else {
+                samples[((samples.len() - 1) as f64 * q).round() as usize]
+            }
+        };
+        eprintln!(
+            "echo latency (ms): n={} p50={:.2} p95={:.2} min={:.2} max={:.2}",
+            samples.len(),
+            at(0.5),
+            at(0.95),
+            samples.first().copied().unwrap_or(0.0),
+            samples.last().copied().unwrap_or(0.0)
+        );
+        assert_eq!(samples.len(), 20, "all twenty writes must echo");
     }
 
     #[test]
