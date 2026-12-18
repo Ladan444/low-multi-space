@@ -2715,7 +2715,7 @@ impl CanvasState {
             Align2::LEFT_BOTTOM,
             AUTOSAVE_HINT,
             FontId::proportional(11.0),
-            self.palette.text_faint,
+            self.palette.text_weak,
         );
 
         // Highlight expiry.

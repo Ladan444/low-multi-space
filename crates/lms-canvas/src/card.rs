@@ -484,7 +484,7 @@ pub fn show_card(
             header_ui.set_clip_rect(button_rect.intersect(canvas_rect));
             apply_zoom(&mut header_ui, zoom * 0.82);
             if header_ui
-                .button("⟳")
+                .button("Заново")
                 .on_hover_text("Перезапустить терминал")
                 .clicked()
             {
@@ -830,7 +830,7 @@ fn workflow_chip(
     lms_types::ports_for(node)?;
     let state = runtime.workflow.state;
     let color = match state {
-        CardWorkflowState::Idle => palette.text_faint,
+        CardWorkflowState::Idle => palette.text_weak,
         CardWorkflowState::Running => palette.accent,
         CardWorkflowState::Success => palette.success,
         CardWorkflowState::Error => palette.danger,
@@ -872,11 +872,6 @@ fn show_trigger(ui: &mut Ui, runtime: &CardRuntime, palette: &Palette, outcome: 
             outcome.workflow_stop = true;
         }
     });
-    ui.label(
-        RichText::new(format!("Статус: {}", runtime.workflow.state.label()))
-            .small()
-            .color(palette.text_weak),
-    );
     if let Some(message) = &runtime.workflow.message {
         ui.label(
             RichText::new(message.chars().take(160).collect::<String>())
@@ -1134,7 +1129,7 @@ fn show_terminal(
             Align2::RIGHT_TOP,
             format!("↑ {}", snapshot.display_offset),
             FontId::monospace(9.0),
-            palette.text_faint,
+            palette.text_weak,
         );
     }
 
@@ -1156,7 +1151,7 @@ fn show_terminal(
             Align2::LEFT_BOTTOM,
             label,
             FontId::proportional(quantize_font(10.0 * zoom).clamp(7.0, 16.0)),
-            palette.text_faint,
+            palette.text_weak,
         );
     }
 }
@@ -1286,10 +1281,10 @@ fn show_runner(
             }
         }
         if runtime.runner.running {
-            if ui.button("■").on_hover_text("Остановить").clicked() {
+            if ui.button("Стоп").on_hover_text("Остановить").clicked() {
                 outcome.runner_stop = true;
             }
-        } else if ui.button("▶").on_hover_text("Выполнить").clicked() {
+        } else if ui.button("Пуск").on_hover_text("Выполнить").clicked() {
             outcome.runner_run = true;
         }
     });
@@ -1328,18 +1323,12 @@ fn show_runner(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let text = if runtime.runner.output.is_empty() {
-                "нет вывода"
+                "Нет вывода"
             } else {
                 &runtime.runner.output
             };
             ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .monospace()
-                        .size(11.5)
-                        .color(palette.text_weak),
-                )
-                .wrap(),
+                egui::Label::new(RichText::new(text).size(11.5).color(palette.text_weak)).wrap(),
             );
         });
 }

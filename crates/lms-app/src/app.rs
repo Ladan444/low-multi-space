@@ -1733,7 +1733,7 @@ impl LmsApp {
             ui.label(
                 RichText::new("spatial core")
                     .small()
-                    .color(palette.text_faint),
+                    .color(palette.text_weak),
             );
             ui.label(RichText::new("/").small().color(palette.text_faint));
             let vault = self
@@ -1741,7 +1741,7 @@ impl LmsApp {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| self.requested_root.display().to_string());
-            ui.label(RichText::new(vault).small().color(palette.text_faint));
+            ui.label(RichText::new(vault).small().color(palette.text_weak));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if bar_button(ui, "+ Карточка", &palette, true)
@@ -1966,13 +1966,13 @@ impl LmsApp {
                     RichText::new(fps)
                         .small()
                         .monospace()
-                        .color(palette.text_faint),
+                        .color(palette.text_weak),
                 );
                 ui.label(
                     RichText::new(stats.lod.as_str())
                         .small()
                         .monospace()
-                        .color(palette.text_faint),
+                        .color(palette.text_weak),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -1980,7 +1980,7 @@ impl LmsApp {
                         stats.total_nodes, stats.visible_nodes
                     ))
                     .small()
-                    .color(palette.text_faint),
+                    .color(palette.text_weak),
                 );
                 if stats.selected_nodes > 0 {
                     ui.label(
@@ -2001,7 +2001,7 @@ impl LmsApp {
                 RichText::new("Alt+S")
                     .small()
                     .monospace()
-                    .color(palette.text_faint),
+                    .color(palette.text_weak),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text("Закрыть").clicked() {
@@ -2012,7 +2012,7 @@ impl LmsApp {
         ui.label(
             RichText::new("Быстрые мысли · автосохранение в .lms/scratchpad.md")
                 .small()
-                .color(palette.text_faint),
+                .color(palette.text_weak),
         );
         ui.add_space(6.0);
         ui.separator();
@@ -2061,7 +2061,7 @@ impl LmsApp {
                     lines
                 ))
                 .small()
-                .color(palette.text_faint),
+                .color(palette.text_weak),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, color) = if self.scratch_saving {
@@ -2072,7 +2072,7 @@ impl LmsApp {
                         palette.accent,
                     )
                 } else {
-                    ("Автосохранение включено".to_owned(), palette.text_faint)
+                    ("Автосохранение включено".to_owned(), palette.text_weak)
                 };
                 ui.label(RichText::new(label).small().color(color));
             });
@@ -2089,14 +2089,14 @@ impl LmsApp {
             ui.label(
                 RichText::new(format!("{} заметок", self.index_entries.len()))
                     .small()
-                    .color(palette.text_faint),
+                    .color(palette.text_weak),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").clicked() {
                     *close_requested = true;
                 }
                 if ui
-                    .small_button("⟳")
+                    .small_button("Обновить")
                     .on_hover_text("Переиндексировать")
                     .clicked()
                 {
@@ -2181,7 +2181,7 @@ impl LmsApp {
                                             .join(" "),
                                     )
                                     .small()
-                                    .color(palette.text_faint),
+                                    .color(palette.text_weak),
                                 );
                             }
                         }
@@ -2290,7 +2290,16 @@ impl LmsApp {
                         ui.set_max_height(560.0);
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("⌕").size(20.0).color(palette.accent));
+                            let (mark_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                            let center = mark_rect.center() + Vec2::new(-1.0, -1.0);
+                            let stroke = Stroke::new(1.6, palette.accent);
+                            let painter = ui.painter();
+                            painter.circle_stroke(center, 5.0, stroke);
+                            painter.line_segment(
+                                [center + Vec2::new(3.6, 3.6), center + Vec2::new(8.0, 8.0)],
+                                stroke,
+                            );
                             let response = ui.add(
                                 TextEdit::singleline(&mut self.spotlight.query)
                                     .hint_text(
@@ -2309,7 +2318,7 @@ impl LmsApp {
                                 RichText::new("Esc")
                                     .small()
                                     .monospace()
-                                    .color(palette.text_faint),
+                                    .color(palette.text_weak),
                             );
                         });
 
@@ -2343,7 +2352,7 @@ impl LmsApp {
                                 ui.label(
                                     RichText::new("Tab — фильтр · ↑↓ — выбор · Enter — открыть")
                                         .small()
-                                        .color(palette.text_faint),
+                                        .color(palette.text_weak),
                                 );
                             });
                         });
@@ -2434,7 +2443,7 @@ impl LmsApp {
                                 right.label(
                                     RichText::new("Нет выбранного элемента")
                                         .small()
-                                        .color(palette.text_faint),
+                                        .color(palette.text_weak),
                                 );
                             }
                         });
@@ -2476,7 +2485,7 @@ impl LmsApp {
                     RichText::new(rel_path)
                         .small()
                         .monospace()
-                        .color(palette.text_faint),
+                        .color(palette.text_weak),
                 );
                 if !tags.is_empty() {
                     ui.label(
@@ -2500,7 +2509,7 @@ impl LmsApp {
                             ui.label(
                                 RichText::new("Markdown-превью загружается…")
                                     .small()
-                                    .color(palette.text_faint),
+                                    .color(palette.text_weak),
                             );
                         } else {
                             CommonMarkViewer::new().show(ui, &mut self.spotlight_cache, preview);
@@ -2557,7 +2566,7 @@ impl LmsApp {
                         ))
                         .small()
                         .monospace()
-                        .color(palette.text_faint),
+                        .color(palette.text_weak),
                     );
                 }
                 if !snippet.is_empty() {
@@ -2589,7 +2598,7 @@ impl LmsApp {
                 ui.label(
                     RichText::new("Enter — показать заметки с тегом")
                         .small()
-                        .color(palette.text_faint),
+                        .color(palette.text_weak),
                 );
             }
             SpotlightItem::Command {
@@ -2602,7 +2611,7 @@ impl LmsApp {
                 ui.label(
                     RichText::new("Enter — выполнить команду")
                         .small()
-                        .color(palette.text_faint),
+                        .color(palette.text_weak),
                 );
             }
         }
@@ -2947,7 +2956,7 @@ fn shortcut_row(ui: &mut Ui, palette: &Palette, keys: &str, action: &str) {
                 .small()
                 .color(palette.text_weak),
         );
-        ui.label(RichText::new(action).small().color(palette.text_faint));
+        ui.label(RichText::new(action).small().color(palette.text_weak));
     });
 }
 
