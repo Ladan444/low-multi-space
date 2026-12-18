@@ -2,6 +2,8 @@ mod app;
 mod config;
 mod core;
 mod fonts;
+mod onboarding;
+mod onboarding_ui;
 mod theme;
 
 fn main() -> eframe::Result {

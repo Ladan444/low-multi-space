@@ -61,6 +61,8 @@ pub struct Palette {
     pub marquee_fill: Color32,
     pub marquee_stroke: Color32,
     pub highlight: Color32,
+    /// Modal backdrop: neutral tint of the world, translucent.
+    pub scrim: Color32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +178,7 @@ impl Palette {
             marquee_fill: Color32::from_rgba_unmultiplied(165, 145, 50, 31),
             marquee_stroke: Color32::from_rgb(165, 145, 50),
             highlight: Color32::from_rgb(255, 251, 216),
+            scrim: Color32::from_rgba_unmultiplied(24, 27, 24, 204),
         }
     }
 }
@@ -227,6 +230,7 @@ impl Palette {
             marquee_fill: Color32::from_rgba_unmultiplied(212, 77, 92, 31),
             marquee_stroke: Color32::from_rgb(212, 77, 92),
             highlight: Color32::from_rgb(212, 77, 92),
+            scrim: Color32::from_rgba_unmultiplied(55, 35, 69, 140),
         }
     }
 }
@@ -278,6 +282,7 @@ impl Palette {
             marquee_fill: Color32::from_rgba_unmultiplied(163, 62, 121, 31),
             marquee_stroke: Color32::from_rgb(163, 62, 121),
             highlight: Color32::from_rgb(163, 62, 121),
+            scrim: Color32::from_rgba_unmultiplied(95, 48, 86, 140),
         }
     }
 }
@@ -329,6 +334,7 @@ impl Palette {
             marquee_fill: Color32::from_rgba_unmultiplied(139, 232, 203, 31),
             marquee_stroke: Color32::from_rgb(139, 232, 203),
             highlight: Color32::from_rgb(191, 169, 187),
+            scrim: Color32::from_rgba_unmultiplied(24, 27, 26, 204),
         }
     }
 }
@@ -380,6 +386,7 @@ impl Palette {
             marquee_fill: Color32::from_rgba_unmultiplied(190, 239, 141, 31),
             marquee_stroke: Color32::from_rgb(190, 239, 141),
             highlight: Color32::from_rgb(175, 253, 240),
+            scrim: Color32::from_rgba_unmultiplied(18, 14, 0, 204),
         }
     }
 }
@@ -431,6 +438,7 @@ impl Palette {
             marquee_fill: Color32::from_rgba_unmultiplied(190, 122, 150, 31),
             marquee_stroke: Color32::from_rgb(190, 122, 150),
             highlight: Color32::from_rgb(225, 237, 160),
+            scrim: Color32::from_rgba_unmultiplied(7, 18, 14, 204),
         }
     }
 }
@@ -485,6 +493,18 @@ mod tests {
             luminance(a).min(luminance(b)),
         );
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn every_theme_scrim_is_translucent() {
+        for theme in ThemeId::ALL {
+            let alpha = theme.palette().scrim.a();
+            assert!(
+                (100..=230).contains(&alpha),
+                "{}: scrim alpha {alpha}",
+                theme.id()
+            );
+        }
     }
 
     #[test]

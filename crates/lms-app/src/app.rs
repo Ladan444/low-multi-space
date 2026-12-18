@@ -25,6 +25,8 @@ use crate::core::{
     CoreBridge, CoreEvent, CoreRequest, NotePayload, SAVE_DEBOUNCE, SCRATCH_DEBOUNCE,
 };
 use crate::fonts::FontReport;
+use crate::onboarding::Wizard;
+use crate::onboarding_ui::{self, WizardAction};
 
 pub struct LmsApp {
     state: CanvasState,
@@ -52,6 +54,8 @@ pub struct LmsApp {
     /// Transient undo/redo confirmation shown for two seconds.
     history_notice: Option<(String, Instant)>,
     cheatsheet_open: bool,
+    wizard: Option<Wizard>,
+    startup_notes: Vec<String>,
 
     watcher: Option<VaultWatcher>,
     watcher_boot: Option<crossbeam_channel::Receiver<Result<VaultWatcher, String>>>,
@@ -436,11 +440,6 @@ impl LmsApp {
         if let Some(missing) = &vault.missing {
             startup_notes.push(format!("vault не найден: {}", missing.display()));
         }
-        let status = if startup_notes.is_empty() {
-            "Инициализация…".to_owned()
-        } else {
-            startup_notes.join(" · ")
-        };
         let config = loaded.config;
         let config_source = loaded.source;
         let palette = theme.palette();
@@ -452,17 +451,23 @@ impl LmsApp {
         });
         let error = core.startup_error().map(str::to_owned);
         let requested_root = vault.path;
-        log::info!("vault root: {}", requested_root.display());
-        if error.is_none() {
-            core.send(CoreRequest::LoadWorkspace {
-                root: requested_root.clone(),
-            });
-        }
+        let default_name = ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        });
+        let wizard = if error.is_none() && !config.onboarding_completed {
+            Some(Wizard::new(config.clone(), theme, default_name))
+        } else {
+            None
+        };
+        let has_wizard = wizard.is_some();
 
         let mut state = CanvasState::new();
         state.palette = palette;
 
-        Self {
+        let mut app = Self {
             state,
             core,
             fonts: font_report,
@@ -484,9 +489,11 @@ impl LmsApp {
             saving: false,
             last_saved_at: None,
             error,
-            status,
+            status: "Инициализация…".to_owned(),
             history_notice: None,
             cheatsheet_open: false,
+            wizard,
+            startup_notes,
             watcher: None,
             watcher_boot: None,
             index_entries: Vec::new(),
@@ -500,7 +507,21 @@ impl LmsApp {
             perf: PerfStats::default(),
             perf_pan: std::env::var_os("LMS_PERF_PAN").is_some(),
             autorun_trigger: std::env::var("LMS_WORKFLOW_AUTORUN").ok(),
+        };
+        if !has_wizard {
+            app.request_workspace();
         }
+        app
+    }
+
+    fn request_workspace(&mut self) {
+        if self.error.is_some() {
+            return;
+        }
+        log::info!("vault root: {}", self.requested_root.display());
+        self.core.send(CoreRequest::LoadWorkspace {
+            root: self.requested_root.clone(),
+        });
     }
 
     fn apply_terminal_snapshot(&mut self, id: NodeId, snapshot: lms_pty::TerminalSnapshot) {
@@ -1728,18 +1749,24 @@ impl LmsApp {
         }
     }
 
-    fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
-        if self.theme == theme {
+    /// Install a palette without touching `config.toml`.
+    fn apply_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
+        let palette = theme.palette();
+        if self.theme == theme && self.state.palette == palette {
             return;
         }
         self.theme = theme;
-        let palette = theme.palette();
         crate::theme::install(ctx, &palette);
         self.state.palette = palette;
         self.core.send(CoreRequest::SetTerminalTheme {
             palette: terminal_palette_for(&palette),
         });
-        self.config.ui.theme = Some(theme.id().to_owned());
+        ctx.request_repaint();
+    }
+
+    /// Store a config draft and persist it through the core (no I/O here).
+    fn commit_config(&mut self, config: AppConfig) {
+        self.config = config;
         if let Some(path) = self
             .config_source
             .as_ref()
@@ -1750,7 +1777,15 @@ impl LmsApp {
                 config: self.config.clone(),
             });
         }
-        ctx.request_repaint();
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
+        if self.theme == theme {
+            return;
+        }
+        self.apply_theme(ctx, theme);
+        self.config.ui.theme = Some(theme.id().to_owned());
+        self.commit_config(self.config.clone());
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -1972,6 +2007,19 @@ impl LmsApp {
             }
         }
         ui.horizontal(|ui| {
+            if !self.startup_notes.is_empty() {
+                ui.vertical(|ui| {
+                    for note in &self.startup_notes {
+                        ui.label(
+                            RichText::new(onboarding_ui::compact_note(note, 120))
+                                .small()
+                                .color(palette.text),
+                        )
+                        .on_hover_text(note);
+                    }
+                });
+                ui.add_space(8.0);
+            }
             let notice = self
                 .history_notice
                 .as_ref()
@@ -2677,6 +2725,42 @@ impl LmsApp {
 impl eframe::App for LmsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(mut wizard) = self.wizard.take() {
+            self.poll_core();
+            let action =
+                onboarding_ui::show(&ctx, &mut wizard, &self.state.palette, &self.startup_notes);
+            match action {
+                Some(WizardAction::Finish) => match wizard.finish() {
+                    Ok(config) => {
+                        self.commit_config(config);
+                        self.request_workspace();
+                    }
+                    Err(_) => self.wizard = Some(wizard),
+                },
+                Some(WizardAction::Skip) => {
+                    let config = wizard.skip();
+                    let theme = wizard.theme();
+                    self.apply_theme(&ctx, theme);
+                    self.commit_config(config);
+                    self.request_workspace();
+                }
+                Some(WizardAction::Next) => {
+                    let _ = wizard.next();
+                    self.wizard = Some(wizard);
+                }
+                Some(WizardAction::Back) => {
+                    wizard.back();
+                    self.wizard = Some(wizard);
+                }
+                None => {
+                    let theme = wizard.theme();
+                    self.wizard = Some(wizard);
+                    self.apply_theme(&ctx, theme);
+                }
+            }
+            return;
+        }
+
         self.perf.begin_frame(Instant::now());
         let update_start = Instant::now();
         self.poll_core();
@@ -2776,6 +2860,10 @@ impl eframe::App for LmsApp {
     }
 
     fn on_exit(&mut self) {
+        // Never write an empty canvas over a vault the wizard has not loaded.
+        if !self.workspace_loaded || self.wizard.is_some() {
+            return;
+        }
         let Some(root) = self.vault_root.clone() else {
             return;
         };
@@ -3016,7 +3104,12 @@ fn shortcut_row(ui: &mut Ui, palette: &Palette, keys: &str, action: &str) {
     });
 }
 
-fn bar_button(ui: &mut Ui, label: &str, palette: &Palette, primary: bool) -> egui::Response {
+pub(crate) fn bar_button(
+    ui: &mut Ui,
+    label: &str,
+    palette: &Palette,
+    primary: bool,
+) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         FontId::proportional(13.0),
@@ -3281,6 +3374,8 @@ mod tests {
             status: String::new(),
             history_notice: None,
             cheatsheet_open: false,
+            wizard: None,
+            startup_notes: Vec::new(),
             watcher: None,
             watcher_boot: None,
             index_entries: entries,
@@ -3676,6 +3771,23 @@ mod tests {
             app.handle_shortcuts(ctx);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn on_exit_does_not_touch_a_vault_before_the_wizard_finishes() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let dir = tempfile::tempdir().expect("tempdir");
+        app.vault_root = Some(dir.path().to_path_buf());
+        app.workspace_loaded = false;
+        app.wizard = Some(Wizard::new(
+            app.config.clone(),
+            app.theme,
+            Some("PC".to_owned()),
+        ));
+        eframe::App::on_exit(&mut app);
+        assert!(!dir.path().join("workspace.canvas").exists());
+        assert!(!dir.path().join(".lms").exists());
     }
 
     #[test]

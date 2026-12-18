@@ -17,6 +17,7 @@ lms-pty = { workspace = true }
 lms-workflow = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
+uuid = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui_commonmark = { workspace = true }
