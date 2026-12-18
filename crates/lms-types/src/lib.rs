@@ -5,6 +5,7 @@
 //! `NodeValue` payload used by the internal data bus.
 
 pub mod canvas;
+pub mod config;
 pub mod geom;
 pub mod ids;
 pub mod value;

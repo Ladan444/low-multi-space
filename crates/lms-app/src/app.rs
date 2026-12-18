@@ -3,7 +3,7 @@
 //! Spotlight omnibar.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::text::LayoutJob;
@@ -16,9 +16,11 @@ use lms_canvas::{
     CanvasRequest, CanvasState, CardWorkflowState, HistoryReport, Lod, Palette, ThemeId, minimap,
 };
 use lms_pty::{RgbColor, TerminalPalette, TerminalSpec};
+use lms_types::config::AppConfig;
 use lms_types::{CanvasFile, CanvasNode, NodeId, WorldPos, WorldRect};
 use lms_vault::{IndexEntry, SearchHit, Vault, VaultWatcher, WatcherSignal};
 
+use crate::config::ConfigSource;
 use crate::core::{
     CoreBridge, CoreEvent, CoreRequest, NotePayload, SAVE_DEBOUNCE, SCRATCH_DEBOUNCE,
 };
@@ -29,6 +31,8 @@ pub struct LmsApp {
     core: CoreBridge,
     fonts: FontReport,
     theme: ThemeId,
+    config: AppConfig,
+    config_source: Option<ConfigSource>,
     vault_root: Option<PathBuf>,
     requested_root: PathBuf,
     default_agent: Option<String>,
@@ -401,7 +405,44 @@ impl LmsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
         let font_report = crate::fonts::install(&ctx);
-        let theme = initial_theme();
+
+        let loaded = crate::config::load_from_env();
+        if let Some(warning) = &loaded.warning {
+            log::warn!("{warning}");
+        }
+        let legacy_theme =
+            theme_settings_path().and_then(|path| std::fs::read_to_string(path).ok());
+        let theme = crate::config::pick_theme(
+            std::env::var("LMS_THEME").ok().as_deref(),
+            loaded.config.ui.theme.as_deref(),
+            legacy_theme.as_deref(),
+        );
+        let env_vault = std::env::var_os("LMS_VAULT");
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let fallback_vault = Path::new(crate::config::DEFAULT_VAULT);
+        let config_root = loaded.config.vault.root.as_deref();
+        let vault = crate::config::pick_vault_root(
+            env_vault.as_deref(),
+            config_root,
+            config_root.is_some_and(|path| path.is_dir()),
+            fallback_vault,
+            fallback_vault.is_dir(),
+            &cwd,
+        );
+        let mut startup_notes = Vec::new();
+        if let Some(warning) = loaded.warning {
+            startup_notes.push(warning);
+        }
+        if let Some(missing) = &vault.missing {
+            startup_notes.push(format!("vault не найден: {}", missing.display()));
+        }
+        let status = if startup_notes.is_empty() {
+            "Инициализация…".to_owned()
+        } else {
+            startup_notes.join(" · ")
+        };
+        let config = loaded.config;
+        let config_source = loaded.source;
         let palette = theme.palette();
         crate::theme::install(&ctx, &palette);
 
@@ -410,7 +451,7 @@ impl LmsApp {
             palette: terminal_palette_for(&palette),
         });
         let error = core.startup_error().map(str::to_owned);
-        let requested_root = resolve_vault_root();
+        let requested_root = vault.path;
         log::info!("vault root: {}", requested_root.display());
         if error.is_none() {
             core.send(CoreRequest::LoadWorkspace {
@@ -426,6 +467,8 @@ impl LmsApp {
             core,
             fonts: font_report,
             theme,
+            config,
+            config_source,
             vault_root: None,
             requested_root,
             default_agent: None,
@@ -441,7 +484,7 @@ impl LmsApp {
             saving: false,
             last_saved_at: None,
             error,
-            status: "Инициализация…".to_owned(),
+            status,
             history_notice: None,
             cheatsheet_open: false,
             watcher: None,
@@ -506,6 +549,9 @@ impl LmsApp {
                         self.last_saved_at = Some(Instant::now());
                         self.status = format!("workspace.canvas · {:.1} КБ", bytes as f32 / 1024.0);
                     }
+                }
+                CoreEvent::ConfigSaved { path } => {
+                    log::debug!("config saved: {}", path.display());
                 }
                 CoreEvent::NoteSaved { rel, bytes } => {
                     self.status = format!("{rel} · сохранено ({bytes} Б)");
@@ -1693,7 +1739,17 @@ impl LmsApp {
         self.core.send(CoreRequest::SetTerminalTheme {
             palette: terminal_palette_for(&palette),
         });
-        save_theme(theme);
+        self.config.ui.theme = Some(theme.id().to_owned());
+        if let Some(path) = self
+            .config_source
+            .as_ref()
+            .map(|source| source.path.clone())
+        {
+            self.core.send(CoreRequest::SaveConfig {
+                path,
+                config: self.config.clone(),
+            });
+        }
         ctx.request_repaint();
     }
 
@@ -3010,42 +3066,13 @@ fn terminal_palette_for(palette: &Palette) -> TerminalPalette {
     }
 }
 
-/// `%APPDATA%\low-multi-space\theme.txt` (or the XDG config directory).
+/// Legacy theme file (`config.toml` replaced it in 6.1; kept for migration).
 fn theme_settings_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(base.join("low-multi-space").join("theme.txt"))
-}
-
-/// `LMS_THEME=<id>` wins over the saved theme, which wins over the default.
-fn initial_theme() -> ThemeId {
-    if let Ok(value) = std::env::var("LMS_THEME") {
-        if let Some(theme) = ThemeId::from_id(value.trim()) {
-            return theme;
-        }
-        log::warn!("unknown LMS_THEME value: {value}");
-    }
-    theme_settings_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|value| ThemeId::from_id(value.trim()))
-        .unwrap_or_default()
-}
-
-fn save_theme(theme: ThemeId) {
-    let Some(path) = theme_settings_path() else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        if let Err(error) = std::fs::create_dir_all(dir) {
-            log::warn!("failed to create {}: {error}", dir.display());
-            return;
-        }
-    }
-    if let Err(error) = std::fs::write(&path, theme.id()) {
-        log::warn!("failed to save theme to {}: {error}", path.display());
-    }
 }
 
 /// `Shift+1` / `Shift+2` arrive with a layout-dependent logical key, so the
@@ -3075,19 +3102,6 @@ fn shift_digit_shortcuts(ctx: &egui::Context) -> (bool, bool) {
         }
         (fit, center)
     })
-}
-
-fn resolve_vault_root() -> PathBuf {
-    if let Ok(value) = std::env::var("LMS_VAULT") {
-        if !value.trim().is_empty() {
-            return PathBuf::from(value);
-        }
-    }
-    let default = PathBuf::from(r"C:\dev\test-vault");
-    if default.is_dir() {
-        return default;
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn scaffold_canvas(
@@ -3247,6 +3261,8 @@ mod tests {
             core: CoreBridge::new(ctx.clone()),
             fonts: FontReport::default(),
             theme: ThemeId::default(),
+            config: AppConfig::default(),
+            config_source: None,
             vault_root: Some(PathBuf::from(".")),
             requested_root: PathBuf::from("."),
             default_agent: None,

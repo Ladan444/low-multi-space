@@ -16,7 +16,7 @@ lms-canvas = { workspace = true }
 lms-pty = { workspace = true }
 lms-workflow = { workspace = true }
 serde = { workspace = true }
-toml = "1.2"
+toml = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui_commonmark = { workspace = true }

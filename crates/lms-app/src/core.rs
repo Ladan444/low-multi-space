@@ -20,6 +20,7 @@ use lms_pty::{
     TerminalEvent, TerminalEventSink, TerminalPalette, TerminalSession, TerminalSnapshot,
     TerminalSpec, run_headless,
 };
+use lms_types::config::AppConfig;
 use lms_types::{CanvasFile, NodeId, NodeValue};
 use lms_vault::{Vault, VaultIndex, WriteSuppressionRegistry};
 use lms_workflow::engine::{NodeReport, RunObserver, RunOutcome, RunRequest, run_workflow};
@@ -64,6 +65,11 @@ pub enum CoreRequest {
     WriteScratchpad {
         root: PathBuf,
         text: String,
+    },
+    /// Atomically write `config.toml` (theme, vault root, future onboarding).
+    SaveConfig {
+        path: PathBuf,
+        config: AppConfig,
     },
     /// Compute the in-memory search results for a query (Phase 2).
     Search {
@@ -145,6 +151,9 @@ pub enum CoreEvent {
     },
     ScratchpadSaved {
         bytes: usize,
+    },
+    ConfigSaved {
+        path: PathBuf,
     },
     SearchResults {
         ticket: u64,
@@ -1000,6 +1009,7 @@ fn request_label(request: &CoreRequest) -> String {
         CoreRequest::SaveCanvas { .. } => "save canvas".to_owned(),
         CoreRequest::WriteNote { rel, .. } => format!("write note {rel}"),
         CoreRequest::WriteScratchpad { .. } => "write scratchpad".to_owned(),
+        CoreRequest::SaveConfig { .. } => "save config".to_owned(),
         CoreRequest::Search { .. } => "search".to_owned(),
         CoreRequest::RefreshIndex { .. } => "refresh index".to_owned(),
         CoreRequest::SpawnTerminal { .. } => "spawn terminal".to_owned(),
@@ -1064,6 +1074,15 @@ fn execute(
                 Ok(bytes) => CoreEvent::ScratchpadSaved { bytes },
                 Err(message) => CoreEvent::Failed {
                     context: "write scratchpad".to_owned(),
+                    message,
+                },
+            }
+        }
+        CoreRequest::SaveConfig { path, config } => {
+            match crate::config::save_atomic(&path, &config) {
+                Ok(()) => CoreEvent::ConfigSaved { path },
+                Err(message) => CoreEvent::Failed {
+                    context: "save config".to_owned(),
                     message,
                 },
             }
@@ -1787,7 +1806,7 @@ command = "local-agent"
             spec: TerminalSpec::command(command, vec!["/Q".to_owned()], 80, 24),
         });
 
-        let mut wait_for =
+        let wait_for =
             |bridge: &CoreBridge, predicate: &mut dyn FnMut(&TerminalSnapshot) -> bool| {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline {
