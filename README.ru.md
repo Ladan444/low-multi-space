@@ -31,7 +31,7 @@
 
 ## Быстрый старт
 
-Нужны Rust 1.95 или новее и GPU с DirectX 12 или Vulkan. Проверенная платформа: Windows 11.
+Нужны Rust 1.95 или новее и GPU с DirectX 12 или Vulkan. Проверенная платформа: Windows 11. Интерфейс пока на русском языке.
 
 ```powershell
 git clone https://github.com/Ladan444/low-multi-space
