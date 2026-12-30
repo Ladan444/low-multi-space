@@ -5,7 +5,9 @@
 //! Links never execute anything — they are a visual/spatial relation stored in
 //! the `.canvas` file.
 
-use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2, pos2};
+use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2};
+
+use crate::palette::Palette;
 use lms_types::{CanvasNode, NodeSide};
 
 /// Radius of a drawn port, in screen pixels.
@@ -152,26 +154,31 @@ pub fn paint_arrow(painter: &Painter, points: [Pos2; 4], color: Color32) {
     ));
 }
 
-pub fn paint_port(painter: &Painter, center: Pos2, kind: PortKind, color: Color32, hovered: bool) {
-    let radius = if hovered {
-        PORT_RADIUS + 1.6
+pub fn paint_port(
+    painter: &Painter,
+    center: Pos2,
+    kind: PortKind,
+    palette: &Palette,
+    active: bool,
+) {
+    let rect = Rect::from_center_size(center, Vec2::splat(PORT_RADIUS * 2.0));
+    let color = if active {
+        palette.focus
     } else {
-        PORT_RADIUS
+        palette.accent
     };
-    painter.circle_filled(
-        center,
-        radius + 1.5,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-    );
-    painter.circle_filled(center, radius, color);
-    if hovered {
-        painter.circle_stroke(
-            center,
-            radius + 4.0,
-            Stroke::new(1.5, Color32::from_white_alpha(150)),
+    let fill = match kind {
+        PortKind::Input => palette.card_bg,
+        PortKind::Output => color,
+    };
+    painter.rect(rect, 0, fill, Stroke::new(1.0, color), StrokeKind::Inside);
+    if active {
+        painter.rect_stroke(
+            rect.expand(3.0),
+            0,
+            Stroke::new(2.0, palette.focus),
+            StrokeKind::Outside,
         );
-    } else {
-        let _ = kind;
     }
 }
 

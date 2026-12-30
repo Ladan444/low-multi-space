@@ -18,7 +18,6 @@ pub struct AppConfig {
     pub version: u32,
     pub onboarding_completed: bool,
     pub profile: Profile,
-    pub ui: UiConfig,
     pub vault: VaultConfig,
     pub ai: AiConfig,
     pub sync: SyncConfig,
@@ -30,7 +29,6 @@ impl Default for AppConfig {
             version: CONFIG_VERSION,
             onboarding_completed: false,
             profile: Profile::default(),
-            ui: UiConfig::default(),
             vault: VaultConfig::default(),
             ai: AiConfig::default(),
             sync: SyncConfig::default(),
@@ -48,13 +46,6 @@ pub struct Profile {
     pub node_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_bio: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UiConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theme: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -111,7 +102,6 @@ mod tests {
         assert_eq!(config.sync.tcp_port, 44556);
         assert!(!config.sync.discoverable);
         assert!(config.profile.node_id.is_none());
-        assert!(config.ui.theme.is_none());
         assert!(config.vault.root.is_none());
         assert!(config.ai.api_key_ref.is_none());
     }

@@ -10,7 +10,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lms_canvas::ThemeId;
 use lms_types::config::{AppConfig, CONFIG_VERSION};
 
 /// Fallback vault used when neither the env nor the config points at one.
@@ -221,14 +220,6 @@ fn reject(source: &ConfigSource, reason: String) -> Loaded {
     }
 }
 
-/// Theme priority: `LMS_THEME` → config → legacy `theme.txt` → default.
-pub fn pick_theme(env: Option<&str>, config: Option<&str>, legacy: Option<&str>) -> ThemeId {
-    env.and_then(|value| ThemeId::from_id(value.trim()))
-        .or_else(|| config.and_then(|value| ThemeId::from_id(value.trim())))
-        .or_else(|| legacy.and_then(|value| ThemeId::from_id(value.trim())))
-        .unwrap_or_default()
-}
-
 /// Resolved vault root plus the config path that was skipped because it is gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultRoot {
@@ -409,15 +400,10 @@ mod tests {
         assert_eq!(loaded.config, AppConfig::default());
         assert!(loaded.warning.is_none());
 
-        fs::write(
-            &path,
-            "onboarding_completed = true\n[ui]\ntheme = \"linen\"\n",
-        )
-        .expect("partial");
+        fs::write(&path, "onboarding_completed = true\n").expect("partial");
         let loaded = load(Some(&source(path.clone())));
         assert!(loaded.config.onboarding_completed);
         assert_eq!(loaded.config.version, CONFIG_VERSION);
-        assert_eq!(loaded.config.ui.theme.as_deref(), Some("linen"));
         assert_eq!(loaded.config.sync.udp_port, 44555);
         assert_eq!(loaded.config.sync.tcp_port, 44556);
         assert!(loaded.config.profile.node_id.is_none());
@@ -428,7 +414,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("nested").join("config.toml");
         let mut config = AppConfig::default();
-        config.ui.theme = Some("bronze".to_owned());
+        config.profile.node_name = Some("workstation".to_owned());
         config.vault.root = Some(PathBuf::from("C:/vaults/work"));
         config.sync.udp_port = 45000;
         save_atomic(&path, &config).expect("save");
@@ -450,26 +436,25 @@ mod tests {
     }
 
     #[test]
-    fn theme_priority() {
-        // Env wins over everything.
-        assert_eq!(
-            pick_theme(Some("linen"), Some("bronze"), Some("willow")),
-            ThemeId::Linen
-        );
-        // Invalid env falls through to the config.
-        assert_eq!(
-            pick_theme(Some("nope"), Some("bronze"), Some("willow")),
-            ThemeId::Bronze
-        );
-        // Invalid config falls through to the legacy file.
-        assert_eq!(
-            pick_theme(None, Some("nope"), Some("willow")),
-            ThemeId::Willow
-        );
-        // Legacy with whitespace.
-        assert_eq!(pick_theme(None, None, Some("  indigo \n")), ThemeId::Indigo);
-        // Nothing set: default.
-        assert_eq!(pick_theme(None, None, None), ThemeId::default());
+    fn legacy_theme_is_ignored_and_omitted_when_saving() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("config.toml");
+        fs::write(
+            &path,
+            "onboarding_completed = true\n[ui]\ntheme = \"linen\"\n[profile]\nnode_name = \"desk\"\n",
+        )
+        .expect("legacy config");
+
+        let loaded = load(Some(&source(path.clone())));
+        assert!(loaded.warning.is_none());
+        assert!(loaded.config.onboarding_completed);
+        assert_eq!(loaded.config.profile.node_name.as_deref(), Some("desk"));
+
+        save_atomic(&path, &loaded.config).expect("save");
+        let saved = fs::read_to_string(&path).expect("read saved config");
+        assert!(!saved.contains("[ui]"));
+        assert!(!saved.contains("theme"));
+        assert_eq!(load(Some(&source(path))).config, loaded.config);
     }
 
     #[test]

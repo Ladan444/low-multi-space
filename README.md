@@ -42,6 +42,14 @@ cargo run --release
 
 `LMS_VAULT` points the app at the folder that holds your notes. The first release build takes a while; the binary lands in `target\release\low-multi-space.exe`.
 
+## Appearance
+
+The native UI uses one fixed LOW **DITHER NOIR** style: grayscale, local monospace fonts, and square corners. Terminal output still supports ANSI colors.
+
+## Windows releases and updates
+
+Download the portable Windows x64 `.exe` from [GitHub Releases](https://github.com/Ladan444/low-multi-space/releases/latest) into a writable directory. In the top bar, open **Обновления → Проверить**. When a newer stable release is available, **Скачать и установить** verifies and replaces the executable; close and reopen the app to run it. Vault and configuration files are not replaced. See [release instructions](docs/RELEASING.md) for packaging.
+
 ## Agent presets
 
 `<vault>/.low-multi-space/agents.toml`:

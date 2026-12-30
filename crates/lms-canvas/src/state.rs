@@ -1475,14 +1475,13 @@ impl CanvasState {
             let hovered = pointer
                 .is_some_and(|position| links::distance_to_curve(points, position) <= threshold);
             hovering |= hovered;
-            let color = if selected {
-                self.palette.highlight
+            let (color, width) = if selected {
+                (self.palette.focus, 3.0)
             } else if hovered {
-                self.palette.accent
+                (self.palette.accent, 2.0)
             } else {
-                self.palette.text_faint
+                (self.palette.line, 1.0)
             };
-            let width = if selected || hovered { 2.6 } else { 1.6 };
             links::paint_edge(&painter, points, color, width);
             links::paint_arrow(&painter, points, color);
         }
@@ -1596,8 +1595,6 @@ impl CanvasState {
         // Every port card is outlined while a link is dragged, so the drop
         // areas are visible before the cursor reaches them.
         if self.edge_drag.is_some() {
-            let radius =
-                egui::CornerRadius::same((10.0 * self.camera.zoom()).clamp(3.0, 18.0) as u8);
             for node in &self.doc.nodes {
                 if !links::node_has_ports(node) {
                     continue;
@@ -1608,8 +1605,8 @@ impl CanvasState {
                 }
                 painter.rect_stroke(
                     screen.expand(2.0),
-                    radius,
-                    Stroke::new(1.0, self.palette.card_border_hover),
+                    0,
+                    Stroke::new(1.0, self.palette.card_border),
                     StrokeKind::Outside,
                 );
             }
@@ -1627,26 +1624,12 @@ impl CanvasState {
                 .edge_drag
                 .as_ref()
                 .is_some_and(|drag| drag.anchor == node.id);
-            let target_reason = drop.as_ref().and_then(|(id, reason)| {
-                if id == &node.id {
-                    Some(reason.clone())
-                } else {
-                    None
-                }
-            });
             let is_target = drop.as_ref().is_some_and(|(id, _)| id == &node.id);
-            if is_target {
-                let color = if target_reason.is_some() {
-                    self.palette.danger
-                } else {
-                    self.palette.highlight
-                };
+            if is_target && drop.as_ref().is_some_and(|(_, reason)| reason.is_none()) {
                 painter.rect_stroke(
                     screen.expand(3.0),
-                    egui::CornerRadius::same(
-                        (10.0 * self.camera.zoom()).clamp(3.0, 18.0) as u8 + 3,
-                    ),
-                    Stroke::new(2.5, color),
+                    0,
+                    Stroke::new(2.0, self.palette.focus),
                     StrokeKind::Outside,
                 );
             }
@@ -1661,17 +1644,7 @@ impl CanvasState {
                     .is_some_and(|drag| is_anchor && drag.kind == kind);
                 let drop_port = is_target && drop_kind == Some(kind);
                 let highlight = hovered || drag_anchor_kind || drop_port;
-                links::paint_port(
-                    &painter,
-                    center,
-                    kind,
-                    if highlight {
-                        self.palette.highlight
-                    } else {
-                        self.palette.accent
-                    },
-                    highlight,
-                );
+                links::paint_port(&painter, center, kind, &self.palette, highlight);
                 // Claim the press above the card body so the port overhang
                 // cannot place a text caret instead of a link gesture.
                 let response = ui.interact(
@@ -1692,7 +1665,7 @@ impl CanvasState {
                         center + offset,
                         align,
                         format!("{} · {}", kind.label(), links::node_port_label(node)),
-                        FontId::proportional(11.0),
+                        FontId::monospace(11.0),
                         self.palette.text_weak,
                     );
                 }
@@ -1734,7 +1707,7 @@ impl CanvasState {
                         position + vec2(14.0, 18.0),
                         Align2::LEFT_TOP,
                         reason,
-                        FontId::proportional(11.0),
+                        FontId::monospace(11.0),
                         self.palette.danger,
                     );
                 }
@@ -2714,7 +2687,7 @@ impl CanvasState {
             pos2(rect.left() + 14.0, rect.bottom() - 12.0),
             Align2::LEFT_BOTTOM,
             AUTOSAVE_HINT,
-            FontId::proportional(11.0),
+            FontId::monospace(11.0),
             self.palette.text_weak,
         );
 
@@ -3245,16 +3218,18 @@ mod tests {
     }
 
     #[test]
-    fn theme_switch_keeps_terminal_text_visible() {
-        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+    fn terminal_text_keeps_its_ansi_color_on_noir_canvas() {
+        fn has_colored_text(shape: &egui::Shape, needle: &str, color: Color32) -> bool {
             match shape {
-                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
-                egui::Shape::Vec(shapes) => {
-                    for shape in shapes {
-                        collect(shape, out);
-                    }
-                }
-                _ => {}
+                egui::Shape::Text(text) => text.galley.job.sections.iter().any(|section| {
+                    section.format.color == color
+                        && text.galley.text()[section.byte_range.start.0..section.byte_range.end.0]
+                            .contains(needle)
+                }),
+                egui::Shape::Vec(shapes) => shapes
+                    .iter()
+                    .any(|shape| has_colored_text(shape, needle, color)),
+                _ => false,
             }
         }
 
@@ -3263,45 +3238,29 @@ mod tests {
         let mut state = CanvasState::new();
         let id = state.add_terminal_card(WorldPos::new(0.0, 0.0));
         let mut snapshot = TerminalSnapshot::empty(40, 12);
-        for (col, ch) in "theme-keeps-text".chars().enumerate() {
-            if let Some(cell) = snapshot.cells.get_mut(col) {
-                cell.ch = ch;
-            }
+        let label = "colored terminal text";
+        let fg = lms_pty::RgbColor::new(255, 85, 85);
+        for (cell, ch) in snapshot.cells.iter_mut().zip(label.chars()) {
+            cell.ch = ch;
+            cell.fg = fg;
         }
         state.set_terminal_snapshot(&id, snapshot);
 
-        let frame = |state: &mut CanvasState| -> Vec<String> {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ui| {
-                    let _ = state.ui(ui);
-                },
-            );
-            output.textures_delta.clear();
-            let mut texts = Vec::new();
-            for clipped in &output.shapes {
-                collect(&clipped.shape, &mut texts);
-            }
-            texts
-        };
-
-        let before = frame(&mut state);
-        assert!(
-            before.iter().any(|text| text.contains("theme-keeps-text")),
-            "{before:?}"
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = state.ui(ui);
+            },
         );
-
-        state.palette = Palette::linen();
-        ctx.set_theme(egui::ThemePreference::Light);
-        ctx.all_styles_mut(|style| style.visuals = egui::Visuals::light());
-        let after = frame(&mut state);
-        assert!(
-            after.iter().any(|text| text.contains("theme-keeps-text")),
-            "terminal text disappeared after the theme switch: {after:?}"
-        );
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|clipped| has_colored_text(
+            &clipped.shape,
+            label,
+            Color32::from_rgb(fg.r, fg.g, fg.b),
+        )));
     }
 
     #[test]

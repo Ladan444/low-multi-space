@@ -1,4 +1,4 @@
-//! LOW-MULTI-SPACE application shell: industrial dark theme, Windows fonts,
+//! LOW-MULTI-SPACE application shell: DITHER NOIR styling, local fonts,
 //! non-blocking Tokio bridge, spatial canvas, scratchpad, vault tree and the
 //! Spotlight omnibar.
 
@@ -13,7 +13,7 @@ use egui::{
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use lms_canvas::{
-    CanvasRequest, CanvasState, CardWorkflowState, HistoryReport, Lod, Palette, ThemeId, minimap,
+    CanvasRequest, CanvasState, CardWorkflowState, HistoryReport, Lod, Palette, minimap,
 };
 use lms_pty::{RgbColor, TerminalPalette, TerminalSpec};
 use lms_types::config::AppConfig;
@@ -32,7 +32,6 @@ pub struct LmsApp {
     state: CanvasState,
     core: CoreBridge,
     fonts: FontReport,
-    theme: ThemeId,
     config: AppConfig,
     config_source: Option<ConfigSource>,
     vault_root: Option<PathBuf>,
@@ -73,6 +72,8 @@ pub struct LmsApp {
     /// `LMS_WORKFLOW_AUTORUN=<trigger id>` starts one run after the workspace
     /// loads; used for budget measurements and headless smoke tests.
     autorun_trigger: Option<String>,
+    #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+    updater: crate::updater::Updater,
 }
 
 struct PerfStats {
@@ -414,13 +415,6 @@ impl LmsApp {
         if let Some(warning) = &loaded.warning {
             log::warn!("{warning}");
         }
-        let legacy_theme =
-            theme_settings_path().and_then(|path| std::fs::read_to_string(path).ok());
-        let theme = crate::config::pick_theme(
-            std::env::var("LMS_THEME").ok().as_deref(),
-            loaded.config.ui.theme.as_deref(),
-            legacy_theme.as_deref(),
-        );
         let env_vault = std::env::var_os("LMS_VAULT");
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let fallback_vault = Path::new(crate::config::DEFAULT_VAULT);
@@ -442,12 +436,12 @@ impl LmsApp {
         }
         let config = loaded.config;
         let config_source = loaded.source;
-        let palette = theme.palette();
-        crate::theme::install(&ctx, &palette);
+        let state = CanvasState::new();
+        crate::theme::install(&ctx, &state.palette);
 
         let core = CoreBridge::new(ctx.clone());
         core.send(CoreRequest::SetTerminalTheme {
-            palette: terminal_palette_for(&palette),
+            palette: terminal_palette_for(&state.palette),
         });
         let error = core.startup_error().map(str::to_owned);
         let requested_root = vault.path;
@@ -458,20 +452,16 @@ impl LmsApp {
                 .filter(|value| !value.is_empty())
         });
         let wizard = if error.is_none() && !config.onboarding_completed {
-            Some(Wizard::new(config.clone(), theme, default_name))
+            Some(Wizard::new(config.clone(), default_name))
         } else {
             None
         };
         let has_wizard = wizard.is_some();
 
-        let mut state = CanvasState::new();
-        state.palette = palette;
-
         let mut app = Self {
             state,
             core,
             fonts: font_report,
-            theme,
             config,
             config_source,
             vault_root: None,
@@ -507,6 +497,8 @@ impl LmsApp {
             perf: PerfStats::default(),
             perf_pan: std::env::var_os("LMS_PERF_PAN").is_some(),
             autorun_trigger: std::env::var("LMS_WORKFLOW_AUTORUN").ok(),
+            #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+            updater: crate::updater::Updater::default(),
         };
         if !has_wizard {
             app.request_workspace();
@@ -892,6 +884,10 @@ impl LmsApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+        if self.updater.is_open() {
+            return;
+        }
         if !self.workspace_loaded {
             return;
         }
@@ -1749,21 +1745,6 @@ impl LmsApp {
         }
     }
 
-    /// Install a palette without touching `config.toml`.
-    fn apply_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
-        let palette = theme.palette();
-        if self.theme == theme && self.state.palette == palette {
-            return;
-        }
-        self.theme = theme;
-        crate::theme::install(ctx, &palette);
-        self.state.palette = palette;
-        self.core.send(CoreRequest::SetTerminalTheme {
-            palette: terminal_palette_for(&palette),
-        });
-        ctx.request_repaint();
-    }
-
     /// Store a config draft and persist it through the core (no I/O here).
     fn commit_config(&mut self, config: AppConfig) {
         self.config = config;
@@ -1779,147 +1760,88 @@ impl LmsApp {
         }
     }
 
-    fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
-        if self.theme == theme {
-            return;
-        }
-        self.apply_theme(ctx, theme);
-        self.config.ui.theme = Some(theme.id().to_owned());
-        self.commit_config(self.config.clone());
-    }
-
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let palette = self.state.palette;
-        ui.horizontal(|ui| {
-            // Logo mark: two nodes joined by an elbow link.
-            let (mark, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(mark, CornerRadius::same(5), palette.canvas_bg);
-            painter.rect_stroke(
-                mark,
-                CornerRadius::same(5),
-                Stroke::new(1.0, palette.card_border),
-                StrokeKind::Inside,
+        ui.horizontal_wrapped(|ui| {
+            let vault = self.vault_root.as_ref().unwrap_or(&self.requested_root);
+            let mut tooltip = format!(
+                "Vault: {}\nШрифт: {}",
+                vault.display(),
+                self.fonts.monospace.as_deref().unwrap_or("встроенный"),
             );
-            let from = mark.left_bottom() + Vec2::new(6.0, -5.0);
-            let to = mark.right_top() + Vec2::new(-6.0, 5.0);
-            let elbow = egui::pos2(from.x + 4.0, to.y);
-            let link = Stroke::new(1.4, palette.accent);
-            painter.line_segment([from, egui::pos2(elbow.x, from.y)], link);
-            painter.line_segment([egui::pos2(elbow.x, from.y), elbow], link);
-            painter.line_segment([elbow, to], link);
-            painter.circle_filled(from, 2.2, palette.accent_scratch);
-            painter.circle_filled(to, 2.2, palette.accent);
-
-            let title = ui
-                .label(RichText::new("LOW-MULTI-SPACE").strong())
-                .on_hover_text(format!(
-                    "UI: {} · Mono: {}",
-                    self.fonts.proportional.as_deref().unwrap_or("default"),
-                    self.fonts.monospace.as_deref().unwrap_or("default")
-                ));
-            if !self.fonts.warnings.is_empty() {
-                title.on_hover_text(self.fonts.warnings.join("\n"));
+            for warning in &self.fonts.warnings {
+                tooltip.push('\n');
+                tooltip.push_str(warning);
             }
+            ui.label(RichText::new("LOW / MULTI SPACE").size(16.0).strong())
+                .on_hover_text(tooltip);
+            ui.separator();
+            if bar_button(ui, "+ Карточка", &palette, true)
+                .on_hover_text("Новая текстовая карточка по центру")
+                .clicked()
+            {
+                self.state.add_text_card_centered();
+            }
+            if bar_button(ui, "+ Runner", &palette, false)
+                .on_hover_text("Headless-команда с выводом")
+                .clicked()
+            {
+                self.state.add_runner_centered();
+            }
+            if bar_button(ui, "+ Терминал", &palette, false)
+                .on_hover_text("Интерактивная PTY-карточка (ConPTY)")
+                .clicked()
+            {
+                self.state.add_terminal_centered();
+            }
+            if bar_button(ui, "Вписать", &palette, false)
+                .on_hover_text("Показать все карточки")
+                .clicked()
+            {
+                self.state.fit_camera();
+            }
+            if bar_button(ui, "Vault", &palette, false)
+                .on_hover_text("Alt+V — дерево заметок")
+                .clicked()
+            {
+                self.vault_tree_open = !self.vault_tree_open;
+                if self.vault_tree_open && self.index_entries.is_empty() {
+                    self.request_index_refresh();
+                }
+            }
+            if bar_button(ui, "Блокнот", &palette, false)
+                .on_hover_text("Alt+S — быстрый блокнот")
+                .clicked()
+            {
+                self.scratchpad_open = !self.scratchpad_open;
+                self.state.ensure_scratchpad();
+            }
+            if let Some(label) = self.state.undo_label() {
+                if bar_button(ui, "Отменить", &palette, false)
+                    .on_hover_text(format!("Отменить: {label} · Ctrl+Z"))
+                    .clicked()
+                {
+                    self.undo();
+                }
+            }
+            if let Some(label) = self.state.redo_label() {
+                if bar_button(ui, "Повторить", &palette, false)
+                    .on_hover_text(format!("Повторить: {label} · Ctrl+Shift+Z / Ctrl+Y"))
+                    .clicked()
+                {
+                    self.redo();
+                }
+            }
+
+            #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+            self.updater.button(ui);
+
             ui.label(
-                RichText::new("spatial core")
+                RichText::new(format!("{:.0}%", self.state.camera.zoom() * 100.0))
                     .small()
                     .color(palette.text_weak),
-            );
-            ui.label(RichText::new("/").small().color(palette.text_faint));
-            let vault = self
-                .vault_root
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| self.requested_root.display().to_string());
-            ui.label(RichText::new(vault).small().color(palette.text_weak));
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if bar_button(ui, "+ Карточка", &palette, true)
-                    .on_hover_text("Новая текстовая карточка по центру")
-                    .clicked()
-                {
-                    self.state.add_text_card_centered();
-                }
-                if bar_button(ui, "+ Runner", &palette, false)
-                    .on_hover_text("Headless-команда с выводом")
-                    .clicked()
-                {
-                    self.state.add_runner_centered();
-                }
-                if bar_button(ui, "+ Терминал", &palette, false)
-                    .on_hover_text("Интерактивная PTY-карточка (ConPTY)")
-                    .clicked()
-                {
-                    self.state.add_terminal_centered();
-                }
-                if bar_button(ui, "Вписать", &palette, false)
-                    .on_hover_text("Показать все карточки")
-                    .clicked()
-                {
-                    self.state.fit_camera();
-                }
-                if bar_button(ui, "Vault", &palette, false)
-                    .on_hover_text("Alt+V — дерево заметок")
-                    .clicked()
-                {
-                    self.vault_tree_open = !self.vault_tree_open;
-                    if self.vault_tree_open && self.index_entries.is_empty() {
-                        self.request_index_refresh();
-                    }
-                }
-                if bar_button(ui, "Блокнот", &palette, false)
-                    .on_hover_text("Alt+S — быстрый блокнот")
-                    .clicked()
-                {
-                    self.scratchpad_open = !self.scratchpad_open;
-                    self.state.ensure_scratchpad();
-                }
-                if let Some(label) = self.state.undo_label() {
-                    if bar_button(ui, "Отменить", &palette, false)
-                        .on_hover_text(format!("Отменить: {label} · Ctrl+Z"))
-                        .clicked()
-                    {
-                        self.undo();
-                    }
-                }
-                if let Some(label) = self.state.redo_label() {
-                    if bar_button(ui, "Повторить", &palette, false)
-                        .on_hover_text(format!("Повторить: {label} · Ctrl+Shift+Z / Ctrl+Y"))
-                        .clicked()
-                    {
-                        self.redo();
-                    }
-                }
-
-                let mut theme = self.theme;
-                egui::ComboBox::from_id_salt("lms-theme")
-                    .selected_text(RichText::new(format!("Тема: {}", theme.name())).small())
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        for candidate in ThemeId::ALL {
-                            ui.selectable_value(&mut theme, candidate, candidate.name());
-                        }
-                    });
-                if theme != self.theme {
-                    let ctx = ui.ctx().clone();
-                    self.set_theme(&ctx, theme);
-                }
-
-                egui::Frame::NONE
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::new(1.0, palette.card_border))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("{:.0}%", self.state.camera.zoom() * 100.0))
-                                .monospace()
-                                .small()
-                                .color(palette.text_weak),
-                        );
-                    });
-            });
+            )
+            .on_hover_text("Масштаб холста");
         });
     }
 
@@ -2006,7 +1928,7 @@ impl LmsApp {
                 ui.ctx().request_repaint_after(NOTICE_TTL - elapsed);
             }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if !self.startup_notes.is_empty() {
                 ui.vertical(|ui| {
                     for note in &self.startup_notes {
@@ -2056,44 +1978,15 @@ impl LmsApp {
             ui.label(RichText::new(label).small().color(color))
                 .on_hover_text(self.status.clone());
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let stats = self.state.stats;
-                // Idle apps repaint a couple of times per second; showing the
-                // instantaneous frame interval there would read as "2 FPS".
-                let redraws = self.perf.redraws_per_sec();
-                let fps = if redraws >= 10 {
-                    format!("{:.0} FPS", self.perf.fps().max(0.0))
-                } else {
-                    "—".to_owned()
-                };
+            let selected = self.state.stats.selected_nodes;
+            if selected > 0 {
+                ui.separator();
                 ui.label(
-                    RichText::new(fps)
+                    RichText::new(format!("Выделено: {selected}"))
                         .small()
-                        .monospace()
-                        .color(palette.text_weak),
+                        .color(palette.text),
                 );
-                ui.label(
-                    RichText::new(stats.lod.as_str())
-                        .small()
-                        .monospace()
-                        .color(palette.text_weak),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{} узлов · {} видимых",
-                        stats.total_nodes, stats.visible_nodes
-                    ))
-                    .small()
-                    .color(palette.text_weak),
-                );
-                if stats.selected_nodes > 0 {
-                    ui.label(
-                        RichText::new(format!("выделено {}", stats.selected_nodes))
-                            .small()
-                            .color(palette.accent),
-                    );
-                }
-            });
+            }
         });
     }
 
@@ -2150,9 +2043,7 @@ impl LmsApp {
             let promote_response = ui
                 .add_enabled(
                     !text.trim().is_empty(),
-                    egui::Button::new("→ В заметку")
-                        .small()
-                        .fill(palette.accent.gamma_multiply(0.22)),
+                    egui::Button::new("В заметку").fill(palette.selected),
                 )
                 .on_hover_text("Promote to Note: создать .md в vault");
             if promote_response.clicked() {
@@ -2305,7 +2196,7 @@ impl LmsApp {
             egui::Order::Middle,
             Id::unique("lms-cheatsheet-dim"),
         ))
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+        .rect_filled(screen, 0, palette.scrim);
 
         let mut close = false;
         egui::Area::new(Id::unique("lms-cheatsheet"))
@@ -2315,8 +2206,7 @@ impl LmsApp {
                 Frame::NONE
                     .fill(palette.card_bg)
                     .stroke(Stroke::new(1.0, palette.card_border))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(18, 14))
+                    .inner_margin(Margin::same(24))
                     .show(ui, |ui| {
                         ui.set_min_width(560.0);
                         ui.label(
@@ -2377,21 +2267,26 @@ impl LmsApp {
         }
         let palette = self.state.palette;
         let mut close = false;
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 64.0).clamp(120.0, 672.0);
+        let stacked = width < 540.0;
+        let content_height = (screen.height() * 0.88 - 48.0).max(80.0);
 
         let modal = egui::Modal::new(Id::unique("lms-spotlight"))
-            .backdrop_color(Color32::from_black_alpha(150))
+            .backdrop_color(palette.scrim)
             .frame(
                 Frame::NONE
                     .fill(palette.card_bg)
-                    .stroke(Stroke::new(1.0, palette.card_border_hover))
-                    .corner_radius(CornerRadius::same(12)),
+                    .stroke(Stroke::new(1.0, palette.card_border))
+                    .inner_margin(Margin::same(24)),
             )
             .show(ctx, |ui| {
-                Frame::NONE
-                    .inner_margin(Margin::symmetric(16, 14))
+                ui.set_width(width);
+                ScrollArea::vertical()
+                    .id_salt("lms-spotlight-body")
+                    .max_height(content_height)
                     .show(ui, |ui| {
-                        ui.set_width(900.0);
-                        ui.set_max_height(560.0);
+                        ui.heading("Поиск");
 
                         ui.horizontal(|ui| {
                             let (mark_rect, _) =
@@ -2406,10 +2301,8 @@ impl LmsApp {
                             );
                             let response = ui.add(
                                 TextEdit::singleline(&mut self.spotlight.query)
-                                    .hint_text(
-                                        "Поиск: заметки · @ карточки холста · # теги · > команды",
-                                    )
-                                    .desired_width(ui.available_width() - 70.0),
+                                    .hint_text("Заметки · @карточки · #теги · >команды")
+                                    .desired_width((ui.available_width() - 36.0).max(48.0)),
                             );
                             if std::mem::take(&mut self.spotlight.focus) {
                                 response.request_focus();
@@ -2418,16 +2311,10 @@ impl LmsApp {
                                 self.spotlight.changed_at = Some(Instant::now());
                                 self.spotlight.selected = 0;
                             }
-                            ui.label(
-                                RichText::new("Esc")
-                                    .small()
-                                    .monospace()
-                                    .color(palette.text_weak),
-                            );
                         });
 
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for tab in SpotlightTab::ORDER {
                                 if ui
                                     .selectable_label(
@@ -2452,14 +2339,14 @@ impl LmsApp {
                                     self.request_spotlight_search(true);
                                 }
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new("Tab — фильтр · ↑↓ — выбор · Enter — открыть")
-                                        .small()
-                                        .color(palette.text_weak),
-                                );
-                            });
                         });
+                        ui.label(
+                            RichText::new(
+                                "Tab — фильтр · ↑↓ — выбор · Enter — открыть · Esc — закрыть",
+                            )
+                            .small()
+                            .color(palette.text_weak),
+                        );
                         ui.separator();
 
                         let items = self.spotlight_items();
@@ -2468,47 +2355,43 @@ impl LmsApp {
                         }
                         let selected = self.spotlight.selected;
 
-                        ui.columns(2, |columns| {
-                            let (left_columns, right_columns) = columns.split_at_mut(1);
-                            let left = &mut left_columns[0];
-                            let right = &mut right_columns[0];
-                            left.set_width(430.0);
-                            right.set_width(430.0);
-
+                        let result_height = if stacked { 168.0 } else { 400.0 };
+                        let needles = spotlight_needles(&self.spotlight.query);
+                        let results = |ui: &mut Ui| {
                             ScrollArea::vertical()
                                 .id_salt("lms-spotlight-results")
-                                .max_height(420.0)
-                                .auto_shrink([false, false])
-                                .show(left, |ui| {
+                                .max_height(result_height)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
                                     if items.is_empty() {
                                         ui.label(
                                             RichText::new("Ничего не найдено")
                                                 .color(palette.text_weak),
                                         );
-                                        return;
+                                        return None;
                                     }
-                                    let needles = spotlight_needles(&self.spotlight.query);
+                                    let mut clicked = None;
                                     for (index, item) in items.iter().enumerate() {
                                         let mut job = LayoutJob::default();
-                                        job.wrap.max_width = 360.0;
+                                        job.wrap.max_width =
+                                            (ui.available_width() - 20.0).max(48.0);
                                         let title_format = TextFormat {
-                                            font_id: FontId::proportional(13.5),
+                                            font_id: FontId::monospace(13.0),
                                             color: palette.text,
                                             ..Default::default()
                                         };
                                         let snippet_format = TextFormat {
-                                            font_id: FontId::proportional(11.5),
-                                            color: palette.text_weak,
+                                            font_id: FontId::monospace(11.0),
+                                            color: if index == selected {
+                                                palette.text
+                                            } else {
+                                                palette.text_weak
+                                            },
                                             ..Default::default()
                                         };
                                         let highlight_format = TextFormat {
-                                            font_id: FontId::proportional(13.0),
-                                            color: palette.text,
-                                            background: crate::theme::mix(
-                                                palette.card_bg,
-                                                palette.accent,
-                                                0.35,
-                                            ),
+                                            color: palette.on_accent,
+                                            background: palette.highlight,
                                             ..Default::default()
                                         };
                                         append_highlighted(
@@ -2534,23 +2417,40 @@ impl LmsApp {
                                             WidgetText::from(job),
                                         );
                                         if response.clicked() {
-                                            self.spotlight.selected = index;
-                                            self.spotlight.activate = true;
+                                            clicked = Some(index);
                                         }
                                     }
-                                });
-
-                            right.separator();
+                                    clicked
+                                })
+                                .inner
+                        };
+                        let clicked = if stacked {
+                            let clicked = results(ui);
+                            ui.separator();
                             if let Some(item) = items.get(selected) {
-                                self.draw_spotlight_preview(right, item);
-                            } else {
-                                right.label(
-                                    RichText::new("Нет выбранного элемента")
-                                        .small()
-                                        .color(palette.text_weak),
-                                );
+                                self.draw_spotlight_preview(ui, item);
                             }
-                        });
+                            clicked
+                        } else {
+                            ui.columns(2, |columns| {
+                                let clicked = results(&mut columns[0]);
+                                let preview = &mut columns[1];
+                                if let Some(item) = items.get(selected) {
+                                    self.draw_spotlight_preview(preview, item);
+                                } else {
+                                    preview.label(
+                                        RichText::new("Нет выбранного элемента")
+                                            .small()
+                                            .color(palette.text_weak),
+                                    );
+                                }
+                                clicked
+                            })
+                        };
+                        if let Some(index) = clicked {
+                            self.spotlight.selected = index;
+                            self.spotlight.activate = true;
+                        }
 
                         if self.spotlight.activate {
                             self.spotlight.activate = false;
@@ -2738,10 +2638,7 @@ impl eframe::App for LmsApp {
                     Err(_) => self.wizard = Some(wizard),
                 },
                 Some(WizardAction::Skip) => {
-                    let config = wizard.skip();
-                    let theme = wizard.theme();
-                    self.apply_theme(&ctx, theme);
-                    self.commit_config(config);
+                    self.commit_config(wizard.skip());
                     self.request_workspace();
                 }
                 Some(WizardAction::Next) => {
@@ -2752,11 +2649,7 @@ impl eframe::App for LmsApp {
                     wizard.back();
                     self.wizard = Some(wizard);
                 }
-                None => {
-                    let theme = wizard.theme();
-                    self.wizard = Some(wizard);
-                    self.apply_theme(&ctx, theme);
-                }
+                None => self.wizard = Some(wizard),
             }
             return;
         }
@@ -2834,7 +2727,7 @@ impl eframe::App for LmsApp {
                     rect.center(),
                     Align2::CENTER_CENTER,
                     "Загрузка vault…",
-                    FontId::proportional(16.0),
+                    FontId::monospace(14.0),
                     self.state.palette.text_weak,
                 );
             }
@@ -2852,6 +2745,8 @@ impl eframe::App for LmsApp {
         self.show_spotlight(&ctx);
         self.show_cheatsheet(&ctx);
         self.perf_panel(&ctx);
+        #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+        self.updater.show(&ctx);
         self.autosave(&ctx);
         self.perf
             .finish_update(update_start.elapsed().as_secs_f32() * 1000.0);
@@ -2918,7 +2813,15 @@ fn append_highlighted(
         if start > cursor {
             job.append(&text[cursor..start], 0.0, normal.clone());
         }
-        job.append(&text[start..end], 0.0, highlight.clone());
+        job.append(
+            &text[start..end],
+            0.0,
+            TextFormat {
+                color: highlight.color,
+                background: highlight.background,
+                ..normal.clone()
+            },
+        );
         cursor = end;
     }
     if cursor < text.len() {
@@ -2983,10 +2886,10 @@ fn draw_radar(
     let width = ui.available_width().max(80.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 220.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), palette.card_bg);
+    painter.rect_filled(rect, CornerRadius::ZERO, palette.card_bg);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::ZERO,
         Stroke::new(1.0, palette.card_border),
         StrokeKind::Inside,
     );
@@ -3018,7 +2921,7 @@ fn draw_radar(
         };
         painter.rect_filled(
             Rect::from_min_max(min, max).intersect(inner),
-            CornerRadius::same(1),
+            CornerRadius::ZERO,
             color,
         );
     }
@@ -3028,7 +2931,7 @@ fn draw_radar(
     let view_max = minimap::world_to_map(world, inner, view.max);
     painter.rect_stroke(
         Rect::from_min_max(view_min, view_max).intersect(inner),
-        CornerRadius::same(2),
+        CornerRadius::ZERO,
         Stroke::new(1.5, palette.minimap_viewport),
         StrokeKind::Inside,
     );
@@ -3088,10 +2991,6 @@ fn terminal_payload(text: &str) -> Vec<u8> {
     payload.into_bytes()
 }
 
-/// Flat top-bar button: ghost by default, filled with the accent when `primary`.
-///
-/// Drawn by hand because `Button::fill`/`Button::stroke` override egui's
-/// hover and pressed visuals.
 fn shortcut_row(ui: &mut Ui, palette: &Palette, keys: &str, action: &str) {
     ui.horizontal(|ui| {
         ui.label(
@@ -3110,62 +3009,35 @@ pub(crate) fn bar_button(
     palette: &Palette,
     primary: bool,
 ) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        FontId::proportional(13.0),
-        palette.text_weak,
-    );
-    let size = galley.size() + Vec2::new(20.0, 10.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let label = RichText::new(label).size(13.0);
+    let button = egui::Button::new(if primary { label.strong() } else { label });
+    if !primary {
+        return ui.add(button);
     }
-    let fill = if primary {
-        if response.hovered() {
-            crate::theme::mix(palette.accent, palette.text, 0.14)
-        } else {
-            palette.accent
-        }
-    } else if response.hovered() {
-        crate::theme::mix(palette.chrome_bg, palette.text, 0.10)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let color = if primary {
-        palette.on_accent
-    } else if response.hovered() {
-        palette.text
-    } else {
-        palette.text_weak
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), fill);
-    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    let response = ui.add(
+        button
+            .fill(palette.selected)
+            .stroke(Stroke::new(1.0, palette.focus)),
+    );
+    if response.has_focus() || response.is_pointer_button_down_on() {
+        ui.painter().rect_stroke(
+            response.rect,
+            0,
+            Stroke::new(2.0, palette.focus),
+            StrokeKind::Inside,
+        );
+    }
     response
 }
 
-/// ANSI palette for the terminal cards of a theme.
+/// Match the terminal defaults to DITHER NOIR without replacing ANSI colors.
 fn terminal_palette_for(palette: &Palette) -> TerminalPalette {
     let rgb = |c: Color32| RgbColor::new(c.r(), c.g(), c.b());
-    let (foreground, background, cursor) = (
+    TerminalPalette::dark(
         rgb(palette.text),
         rgb(palette.canvas_bg),
         rgb(palette.accent_terminal),
-    );
-    if palette.dark {
-        TerminalPalette::dark(foreground, background, cursor)
-    } else {
-        TerminalPalette::light(foreground, background, cursor)
-    }
-}
-
-/// Legacy theme file (`config.toml` replaced it in 6.1; kept for migration).
-fn theme_settings_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("low-multi-space").join("theme.txt"))
+    )
 }
 
 /// `Shift+1` / `Shift+2` arrive with a layout-dependent logical key, so the
@@ -3353,7 +3225,6 @@ mod tests {
             state,
             core: CoreBridge::new(ctx.clone()),
             fonts: FontReport::default(),
-            theme: ThemeId::default(),
             config: AppConfig::default(),
             config_source: None,
             vault_root: Some(PathBuf::from(".")),
@@ -3389,6 +3260,8 @@ mod tests {
             perf: PerfStats::default(),
             perf_pan: false,
             autorun_trigger: None,
+            #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+            updater: crate::updater::Updater::default(),
         }
     }
 
@@ -3399,14 +3272,22 @@ mod tests {
         assert_eq!(app.state.doc.nodes.len(), 4);
         assert_eq!(app.state.doc.nodes[0].node_type, NodeType::Text);
 
-        for tab in SpotlightTab::ORDER {
-            app.spotlight.tab = tab;
-            app.spotlight.selected = 0;
-            let frame_ctx = ctx.clone();
-            let mut output = ctx.run_ui(egui::RawInput::default(), |_ui| {
-                app.show_spotlight(&frame_ctx);
-            });
-            output.textures_delta.clear();
+        crate::theme::install(&ctx, &app.state.palette);
+        for width in [320.0, 1100.0] {
+            for tab in SpotlightTab::ORDER {
+                app.spotlight.tab = tab;
+                app.spotlight.selected = 0;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 720.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.show_spotlight(ui.ctx()));
+                output.textures_delta.clear();
+                assert!(!output.shapes.is_empty());
+            }
         }
         app.spotlight.tag_filter = Some("план".to_owned());
         let frame_ctx = ctx.clone();
@@ -3780,11 +3661,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         app.vault_root = Some(dir.path().to_path_buf());
         app.workspace_loaded = false;
-        app.wizard = Some(Wizard::new(
-            app.config.clone(),
-            app.theme,
-            Some("PC".to_owned()),
-        ));
+        app.wizard = Some(Wizard::new(app.config.clone(), Some("PC".to_owned())));
         eframe::App::on_exit(&mut app);
         assert!(!dir.path().join("workspace.canvas").exists());
         assert!(!dir.path().join(".lms").exists());

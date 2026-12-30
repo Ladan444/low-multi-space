@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Rect, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, TextEdit, TextFormat, TextStyle, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, CursorIcon, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextEdit, TextFormat, TextStyle, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkScrollOptions, CommonMarkViewer};
 use lms_pty::{AgentPreset, TerminalSnapshot};
@@ -264,97 +264,114 @@ pub fn show_card(
 
     let zoom = camera.zoom();
     let is_group = node.node_type == NodeType::Group;
-    let accent = palette.accent_for(node);
-    let radius = CornerRadius::same((10.0 * zoom).clamp(3.0, 18.0) as u8);
     let painter = ui.painter_at(canvas_rect);
     let hovered = ui.rect_contains_pointer(screen);
 
     let header_height = (HEADER_WORLD * zoom).clamp(18.0, 84.0);
     let header = Rect::from_min_size(screen.min, vec2(screen.width(), header_height));
-    let marker_radius = (4.0 * zoom).clamp(2.0, 9.0);
-    let marker_center = pos2(screen.left() + (17.0 * zoom).max(9.0), header.center().y);
+    let header_surface = header.intersect(screen);
+    let marker_half = (4.0 * zoom).clamp(2.0, 9.0);
+    let marker_center = pos2(screen.left() + (16.0 * zoom).max(9.0), header.center().y);
 
-    // Card body: a flat surface, a hairline under the header and a border.
-    // There is no drop shadow; depth comes from the canvas/card contrast.
-    if is_group {
-        painter.rect_filled(screen, radius, palette.group_fill);
-    } else {
-        painter.rect_filled(screen, radius, palette.card_bg);
-        painter.line_segment(
-            [
-                pos2(screen.left() + 1.0, header.bottom()),
-                pos2(screen.right() - 1.0, header.bottom()),
-            ],
-            Stroke::new(1.0, palette.card_border),
-        );
+    // Groups frame a region without covering the cards and links inside it.
+    if !is_group {
+        painter.rect_filled(screen, 0, palette.card_bg);
     }
-
-    // Type marker: one dot per card, three colour categories.
-    painter.circle_filled(marker_center, marker_radius, accent);
-
-    if highlighted {
-        painter.rect_stroke(
-            screen.expand(3.0),
-            CornerRadius::same(radius.nw + 3),
-            Stroke::new(3.0, palette.highlight),
-            StrokeKind::Outside,
-        );
-    }
-
-    let border_color = if terminal_focused {
-        palette.accent_terminal
-    } else if selected || highlighted {
-        palette.accent
+    let header_color = if highlighted {
+        palette.highlight
+    } else if selected {
+        palette.selected
     } else if hovered {
-        palette.card_border_hover
+        palette.card_header
+    } else {
+        palette.card_bg
+    };
+    let title_color = if highlighted {
+        palette.on_accent
+    } else {
+        palette.text
+    };
+    painter.rect_filled(header_surface, 0, header_color);
+    if header.bottom() < screen.bottom() {
+        painter.line_segment(
+            [header_surface.left_bottom(), header_surface.right_bottom()],
+            Stroke::new(
+                1.0,
+                if highlighted {
+                    palette.focus
+                } else {
+                    palette.line_soft
+                },
+            ),
+        );
+    }
+
+    // Marker shapes distinguish capture, interactive and content cards without hue.
+    let header_painter = painter.with_clip_rect(header_surface);
+    let marker = Rect::from_center_size(marker_center, Vec2::splat(marker_half * 2.0));
+    if node.is_scratchpad() {
+        header_painter.rect_filled(
+            marker.shrink2(vec2(0.0, marker_half * 0.65)),
+            0,
+            title_color,
+        );
+    } else if node.is_terminal() || node.is_runner() || node.node_type == NodeType::Link {
+        header_painter.rect_filled(marker, 0, title_color);
+    } else {
+        header_painter.rect_stroke(marker, 0, Stroke::new(1.0, title_color), StrokeKind::Inside);
+    }
+
+    let border_color = if selected || highlighted || hovered || terminal_focused {
+        palette.focus
     } else if is_group {
-        palette.group_stroke
+        palette.line
     } else {
         palette.card_border
     };
     painter.rect_stroke(
         screen,
-        radius,
-        Stroke::new(
-            if selected || terminal_focused {
-                2.0
-            } else {
-                1.0
-            },
-            border_color,
-        ),
+        0,
+        Stroke::new(if selected { 2.0 } else { 1.0 }, border_color),
         StrokeKind::Inside,
     );
+    if terminal_focused || highlighted {
+        painter.rect_stroke(
+            screen.expand(3.0),
+            0,
+            Stroke::new(2.0, palette.focus),
+            StrokeKind::Outside,
+        );
+    }
 
     // Title (clipped to the header).
-    let title_font = FontId::proportional(quantize_font(13.0 * zoom).clamp(7.0, 42.0));
+    let title_font = FontId::monospace(quantize_font(13.0 * zoom).clamp(7.0, 42.0));
     let title = node.title();
     let title_pos = pos2(
-        marker_center.x + marker_radius + (8.0 * zoom).max(5.0),
+        marker_center.x + marker_half + (8.0 * zoom).max(5.0),
         header.center().y,
     );
-    let title_galley =
-        painter
-            .with_clip_rect(header)
-            .layout_no_wrap(title, title_font.clone(), palette.text);
+    let title_galley = header_painter.layout_no_wrap(title, title_font.clone(), title_color);
     let title_height = title_galley.size().y;
     let title_y = header.center().y - title_height * 0.5;
-    painter.with_clip_rect(header).galley(
+    header_painter.galley(
         pos2(title_pos.x, title_y),
         title_galley.clone(),
-        palette.text,
+        title_color,
     );
 
-    // Workflow status chip right after the title, so every workflow card shows
-    // its last run without extra chrome.
-    if let Some(state) = workflow_chip(node, runtime, palette) {
-        let (label, color) = state;
-        let suffix = painter.with_clip_rect(header).layout_no_wrap(
+    // Workflow status right after the title, without extra chrome.
+    if let Some((label, color)) = workflow_chip(node, runtime, palette) {
+        let color = if selected || highlighted {
+            title_color
+        } else {
+            color
+        };
+        let suffix = header_painter.layout_no_wrap(
             format!("· {label}"),
-            FontId::proportional((title_font.size * 0.82).max(6.0)),
+            FontId::monospace(quantize_font(title_font.size * 11.0 / 13.0).max(6.0)),
             color,
         );
-        painter.with_clip_rect(header).galley(
+        header_painter.galley(
             pos2(
                 title_pos.x + title_galley.size().x + 6.0 * zoom.max(0.6),
                 header.center().y - suffix.size().y * 0.5,
@@ -587,8 +604,6 @@ pub fn show_card(
         );
         child.set_clip_rect(body_rect.intersect(canvas_rect));
         apply_zoom(&mut child, zoom);
-        child.style_mut().visuals.text_edit_bg_color = Some(Color32::TRANSPARENT);
-        child.style_mut().visuals.extreme_bg_color = Color32::TRANSPARENT;
 
         if node.is_trigger() {
             show_trigger(&mut child, runtime, palette, &mut outcome);
@@ -691,10 +706,10 @@ pub fn show_card(
             pos2(screen.right() - handle_size, screen.bottom() - handle_size),
             Vec2::splat(handle_size),
         );
-        let handle_color = if selected {
-            palette.accent
+        let handle_color = if selected || hovered {
+            palette.focus
         } else {
-            palette.text_faint
+            palette.card_border
         };
         for offset in [4.0_f32, 8.0, 12.0] {
             let offset = offset * zoom;
@@ -952,7 +967,6 @@ fn text_editor(ui: &mut Ui, text: &mut String, monospace: bool, body_rect: Rect)
         .max_height(height)
         .show(ui, |ui| {
             let mut edit = TextEdit::multiline(text)
-                .frame(egui::Frame::NONE)
                 .desired_width(width)
                 .desired_rows(3)
                 .hint_text("Пиши здесь…");
@@ -976,7 +990,7 @@ fn show_terminal(
     focused: bool,
     outcome: &mut CardOutcome,
 ) {
-    painter.rect_filled(body_rect, CornerRadius::same(4), palette.canvas_bg);
+    painter.rect_filled(body_rect, 0, palette.canvas_bg);
     let font_size = quantize_font(TERMINAL_FONT_BASE * zoom).clamp(8.0, 34.0);
     let font = FontId::monospace(font_size);
     let char_width = painter
@@ -1033,7 +1047,7 @@ fn show_terminal(
             body_rect.center(),
             Align2::CENTER_CENTER,
             message,
-            FontId::proportional(quantize_font(12.0 * zoom).clamp(8.0, 26.0)),
+            FontId::monospace(quantize_font(12.0 * zoom).clamp(8.0, 26.0)),
             if runtime.terminal.error.is_some() {
                 palette.danger
             } else {
@@ -1115,12 +1129,13 @@ fn show_terminal(
                     ),
                     vec2(char_width, row_height),
                 );
-                let cursor_color = if focused {
-                    palette.accent_terminal
+                // Outline the cursor without replacing the glyph or its ANSI colors.
+                let stroke = if focused {
+                    Stroke::new(2.0, palette.focus)
                 } else {
-                    palette.accent_terminal.gamma_multiply(0.5)
+                    Stroke::new(1.0, palette.line)
                 };
-                painter.rect_filled(cursor_rect, 0, cursor_color);
+                painter.rect_stroke(cursor_rect, 0, stroke, StrokeKind::Inside);
             }
         }
     } else {
@@ -1138,7 +1153,7 @@ fn show_terminal(
             pos2(body_rect.left() + 6.0, body_rect.bottom() - 4.0),
             Align2::LEFT_BOTTOM,
             error,
-            FontId::proportional(quantize_font(10.0 * zoom).clamp(7.0, 16.0)),
+            FontId::monospace(quantize_font(10.0 * zoom).clamp(7.0, 16.0)),
             palette.danger,
         );
     } else if let Some(code) = runtime.terminal.exited {
@@ -1150,7 +1165,7 @@ fn show_terminal(
             pos2(body_rect.left() + 6.0, body_rect.bottom() - 4.0),
             Align2::LEFT_BOTTOM,
             label,
-            FontId::proportional(quantize_font(10.0 * zoom).clamp(7.0, 16.0)),
+            FontId::monospace(quantize_font(10.0 * zoom).clamp(7.0, 16.0)),
             palette.text_weak,
         );
     }
@@ -1265,7 +1280,7 @@ fn show_runner(
     outcome: &mut CardOutcome,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("$").monospace().color(palette.accent_runner));
+        ui.label(RichText::new("$").monospace().color(palette.accent));
         let width = (ui.available_width() - 64.0).max(60.0);
         let before = runtime.runner.command.clone();
         let command = ui.add(
@@ -1372,15 +1387,25 @@ fn paint_terminal_state(
     if body_rect.width() < 4.0 || body_rect.height() < 4.0 {
         return;
     }
-    let color = if runtime.terminal.error.is_some() {
-        palette.danger
+    let (label, fill, border) = if runtime.terminal.error.is_some() {
+        ("Ошибка", palette.selected, Stroke::new(2.0, palette.focus))
     } else if runtime.terminal.exited.is_some() {
-        palette.text_faint
+        (
+            "Завершён",
+            palette.card_header,
+            Stroke::new(1.0, palette.line),
+        )
     } else {
-        palette.accent_terminal
+        ("PTY", palette.card_bg, Stroke::new(1.0, palette.accent))
     };
-    painter.rect_filled(body_rect, 3, color.gamma_multiply(0.25));
-    painter.rect_stroke(body_rect, 3, Stroke::new(1.0, color), StrokeKind::Inside);
+    painter.rect(body_rect, 0, fill, border, StrokeKind::Inside);
+    if body_rect.height() >= 14.0 {
+        let galley = painter.layout_no_wrap(label.to_owned(), FontId::monospace(9.0), palette.text);
+        if galley.size().x + 4.0 <= body_rect.width() {
+            let offset = galley.size() * 0.5;
+            painter.galley(body_rect.center() - offset, galley, palette.text);
+        }
+    }
 }
 
 fn paint_snippet(
@@ -1423,7 +1448,7 @@ fn paint_snippet(
         return;
     }
     let snippet: String = trimmed.chars().take(420).collect();
-    let font = FontId::proportional(quantize_font(12.0 * zoom).clamp(6.0, 28.0));
+    let font = FontId::monospace(quantize_font(12.0 * zoom).clamp(6.0, 28.0));
     let galley = painter.layout(snippet, font, palette.text_weak, body_rect.width());
     painter
         .with_clip_rect(body_rect)

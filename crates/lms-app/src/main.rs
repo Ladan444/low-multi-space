@@ -5,6 +5,8 @@ mod fonts;
 mod onboarding;
 mod onboarding_ui;
 mod theme;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod updater;
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(

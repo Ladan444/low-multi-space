@@ -5,10 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use egui::{
-    Color32, CornerRadius, CursorIcon, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    Ui, pos2, vec2,
-};
+use egui::{CursorIcon, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lms_types::{CanvasFile, NodeId, NodeType, WorldPos, WorldRect};
 
 use crate::camera::Camera;
@@ -92,11 +89,15 @@ pub fn show(
     }
 
     let painter = painter.with_clip_rect(map_rect);
-    painter.rect_filled(map_rect, CornerRadius::same(8), palette.minimap_bg);
-    painter.rect_stroke(
+    painter.rect(
         map_rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, palette.minimap_border),
+        0,
+        palette.card_bg,
+        if response.hovered() || response.dragged() {
+            Stroke::new(1.0, palette.focus)
+        } else {
+            Stroke::new(1.0, palette.card_border)
+        },
         StrokeKind::Inside,
     );
 
@@ -116,16 +117,29 @@ pub fn show(
         if !mapped.intersects(inner) {
             continue;
         }
-        let color = if node.node_type == NodeType::Group {
-            palette.minimap_group
-        } else if selection.contains(&node.id) {
-            palette.accent
-        } else if node.is_scratchpad() {
-            palette.accent_scratch
+        if selection.contains(&node.id) {
+            let selected =
+                Rect::from_center_size(mapped.center(), mapped.size().max(vec2(4.0, 4.0)));
+            let selected = selected.intersect(inner);
+            if node.node_type != NodeType::Group {
+                painter.rect_filled(selected, 0, palette.selected);
+            }
+            painter.rect_stroke(
+                selected,
+                0,
+                Stroke::new(2.0, palette.focus),
+                StrokeKind::Inside,
+            );
+        } else if node.node_type == NodeType::Group {
+            painter.rect_stroke(
+                mapped.intersect(inner),
+                0,
+                Stroke::new(1.0, palette.line),
+                StrokeKind::Inside,
+            );
         } else {
-            palette.minimap_node
-        };
-        painter.rect_filled(mapped.intersect(inner), CornerRadius::same(1), color);
+            painter.rect_filled(mapped.intersect(inner), 0, palette.line);
+        }
     }
 
     let view_min = world_to_map(world, inner, view.min);
@@ -133,26 +147,9 @@ pub fn show(
     let view_rect = Rect::from_min_max(view_min, view_max);
     painter.rect_stroke(
         view_rect.intersect(inner),
-        CornerRadius::same(2),
-        Stroke::new(1.5, palette.minimap_viewport),
+        0,
+        Stroke::new(1.0, palette.accent),
         StrokeKind::Inside,
-    );
-
-    // Corner ticks for an industrial feel.
-    let tick = Color32::from_rgba_unmultiplied(124, 140, 255, 120);
-    painter.line_segment(
-        [
-            pos2(map_rect.left() + 6.0, map_rect.top() + 6.0),
-            pos2(map_rect.left() + 18.0, map_rect.top() + 6.0),
-        ],
-        Stroke::new(1.0, tick),
-    );
-    painter.line_segment(
-        [
-            pos2(map_rect.left() + 6.0, map_rect.top() + 6.0),
-            pos2(map_rect.left() + 6.0, map_rect.top() + 18.0),
-        ],
-        Stroke::new(1.0, tick),
     );
 
     response
